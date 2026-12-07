@@ -126,6 +126,24 @@ public class ColumnVectorTest extends CudfTestBase {
       "}";
 
   @Test
+  void testChildReferenceRetainsListElementStorage() {
+    ColumnVector retained;
+    try (ColumnVector elements = ColumnVector.fromInts(10, 20);
+         ColumnVector singletonOffsets = ColumnVector.fromInts(0, 1, 2);
+         ColumnVector unevenOffsets = ColumnVector.fromInts(0, 0, 2);
+         ColumnVector singleton = elements.makeListFromOffsets(2, singletonOffsets);
+         ColumnVector uneven = elements.makeListFromOffsets(2, unevenOffsets)) {
+      assertTrue(singleton.isSingleElementList());
+      assertFalse(uneven.isSingleElementList());
+      retained = singleton.referenceChild(0);
+    }
+    try (ColumnVector child = retained;
+         ColumnVector expected = ColumnVector.fromInts(10, 20)) {
+      assertColumnsAreEqual(expected, child);
+    }
+  }
+
+  @Test
   void testTransformVector() {
     try (ColumnVector cv = ColumnVector.fromBoxedInts(2, 3, null, 4);
          ColumnVector cv1 = cv.transform(ptx, true);

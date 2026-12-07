@@ -55,6 +55,7 @@ public final class ColumnVector extends ColumnView {
   private Optional<Long> nullCount = Optional.empty();
   private int refCount;
   private EventHandler eventHandler;
+  private volatile Boolean singleElementList;
 
   /**
    * Wrap an existing on device cudf::column with the corresponding ColumnVector. The new
@@ -170,6 +171,50 @@ public final class ColumnVector extends ColumnView {
     incRefCountInternal(true);
   }
 
+
+  private ColumnVector(ColumnVector owner, int childIndex) {
+    super(new OffHeapState(owner, childIndex));
+    MemoryCleaner.register(this, offHeap);
+    this.refCount = 0;
+    incRefCountInternal(true);
+  }
+
+  /**
+   * Returns a reference to the child data without copying its device buffers. The reference
+   * keeps the owning vector alive until closed.
+   */
+  public ColumnVector referenceChild(int childIndex) {
+    if (childIndex < 0 || childIndex >= getNumChildren()) {
+      throw new IndexOutOfBoundsException("Invalid column child index: " + childIndex);
+    }
+    return new ColumnVector(this, childIndex);
+  }
+
+  /**
+   * Whether each row in this list column is non-null and has exactly one element.
+   * A column's data and offsets are immutable for its lifetime.
+   */
+  public boolean isSingleElementList() {
+    if (!DType.LIST.equals(getType()) || getRowCount() == 0) {
+      return false;
+    }
+    Boolean known = singleElementList;
+    if (known != null) {
+      return known;
+    }
+    boolean result = false;
+    if (getNullCount() == 0) {
+      try (ColumnView elements = getChildColumnView(0)) {
+        if (elements.getRowCount() == getRowCount()) {
+          try (ColumnVector lengths = countElements(); Scalar smallest = lengths.min()) {
+            result = smallest.isValid() && smallest.getInt() >= 1;
+          }
+        }
+      }
+    }
+    singleElementList = result;
+    return result;
+  }
 
   /**
    * For a ColumnVector this is really just incrementing the reference count.
@@ -952,6 +997,22 @@ public final class ColumnVector extends ColumnView {
     private long columnHandle;
     private long viewHandle = 0;
     private List<MemoryBuffer> toClose = new ArrayList<>();
+    private ColumnVector owner;
+
+    private OffHeapState(ColumnVector owner, int childIndex) {
+      this.owner = owner.incRefCount();
+      try {
+        this.viewHandle = ColumnView.getChildCvPointer(owner.getNativeView(), childIndex);
+      } catch (Throwable t) {
+        try {
+          this.owner.close();
+        } catch (Throwable closeError) {
+          t.addSuppressed(closeError);
+        }
+        this.owner = null;
+        throw t;
+      }
+    }
 
 
     /**
@@ -1114,6 +1175,20 @@ public final class ColumnVector extends ColumnView {
         }
         neededCleanup = true;
       }
+      if (owner != null) {
+        try {
+          owner.close();
+        } catch (Throwable t) {
+          if (toThrow != null) {
+            toThrow.addSuppressed(t);
+          } else {
+            toThrow = t;
+          }
+        } finally {
+          owner = null;
+        }
+        neededCleanup = true;
+      }
       if (toThrow != null) {
         throw new RuntimeException(toThrow);
       }
@@ -1128,7 +1203,7 @@ public final class ColumnVector extends ColumnView {
 
     @Override
     public boolean isClean() {
-      return viewHandle == 0 && columnHandle == 0 && toClose.isEmpty();
+      return viewHandle == 0 && columnHandle == 0 && toClose.isEmpty() && owner == null;
     }
   }
 

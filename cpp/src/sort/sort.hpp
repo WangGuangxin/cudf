@@ -52,5 +52,11 @@ std::unique_ptr<column> sorted_order(column_view const& input,
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr);
 
+std::unique_ptr<column> sorted_order_lsd(table_view const& input,
+                                         std::vector<order> const& column_order,
+                                         std::vector<null_order> const& null_precedence,
+                                         cuda::stream_ref stream,
+                                         cudf::memory_resources mr);
+
 }  // namespace detail
 }  // namespace cudf

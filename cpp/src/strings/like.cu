@@ -125,6 +125,17 @@ struct like_fn {
       // restore saved positions
       pattern_itr = last_pattern_itr;
       last_target_itr += bytes_in_utf8_byte(*last_target_itr);
+
+      // Backtracking always resumes at the literal following the saved multi-wildcard, so any
+      // target byte differing from that literal's first byte cannot begin a match and can be
+      // skipped without decoding it.
+      auto const next_byte = d_pattern.data()[last_pattern_itr.byte_offset()];
+      if (next_byte != single_wildcard && next_byte != multi_wildcard && next_byte != esc_char &&
+          is_begin_utf8_char(next_byte)) {
+        while (last_target_itr < target_end && *last_target_itr != next_byte) {
+          ++last_target_itr;
+        }
+      }
       target_itr = last_target_itr;
     }
     return result;

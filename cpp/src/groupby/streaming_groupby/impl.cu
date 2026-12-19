@@ -519,7 +519,8 @@ std::unique_ptr<table> streaming_groupby::impl::gather_distinct_keys(
     return std::make_unique<table>(_compacted_batches[0]->view(), stream, mr);
   }
   std::vector<table_view> distinct_keys(_compacted_batches.size());
-  std::ranges::transform(_compacted_batches, distinct_keys.begin(), &table::view);
+  std::ranges::transform(
+    _compacted_batches, distinct_keys.begin(), [](auto const& batch) { return batch->view(); });
   return cudf::concatenate(distinct_keys, stream, mr);
 }
 

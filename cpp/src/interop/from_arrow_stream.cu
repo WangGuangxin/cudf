@@ -129,7 +129,8 @@ std::unique_ptr<table> from_arrow_stream(ArrowArrayStream* input,
   if (chunks.size() == 1) { return std::move(chunks[0]); }
   auto chunk_views = std::vector<table_view>{};
   chunk_views.reserve(chunks.size());
-  std::ranges::transform(chunks, std::back_inserter(chunk_views), &table::view);
+  std::ranges::transform(
+    chunks, std::back_inserter(chunk_views), [](auto const& chunk) { return chunk->view(); });
   return cudf::detail::concatenate(chunk_views, stream, mr);
 }
 
@@ -175,7 +176,8 @@ std::unique_ptr<column> from_arrow_stream_column(ArrowArrayStream* input,
   if (chunks.size() == 1) { return std::move(chunks[0]); }
   auto chunk_views = std::vector<column_view>{};
   chunk_views.reserve(chunks.size());
-  std::ranges::transform(chunks, std::back_inserter(chunk_views), &column::view);
+  std::ranges::transform(
+    chunks, std::back_inserter(chunk_views), [](auto const& chunk) { return chunk->view(); });
   return cudf::detail::concatenate(chunk_views, stream, mr);
 }
 

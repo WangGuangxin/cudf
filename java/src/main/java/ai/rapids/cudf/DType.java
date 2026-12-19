@@ -66,7 +66,7 @@ public final class DType {
     DURATION_MILLISECONDS(8, 19),
     DURATION_MICROSECONDS(8, 20),
     DURATION_NANOSECONDS(8, 21),
-    //DICTIONARY32(4, 22),
+    DICTIONARY32(0, 22),
 
     STRING(0, 23),
     LIST(0, 24),
@@ -128,6 +128,7 @@ public final class DType {
   public static final DType DURATION_MILLISECONDS = new DType(DTypeEnum.DURATION_MILLISECONDS);
   public static final DType DURATION_MICROSECONDS = new DType(DTypeEnum.DURATION_MICROSECONDS);
   public static final DType DURATION_NANOSECONDS = new DType(DTypeEnum.DURATION_NANOSECONDS);
+  public static final DType DICTIONARY32 = new DType(DTypeEnum.DICTIONARY32);
   public static final DType STRING = new DType(DTypeEnum.STRING);
   public static final DType LIST = new DType(DTypeEnum.LIST);
   public static final DType STRUCT = new DType(DTypeEnum.STRUCT);
@@ -158,7 +159,7 @@ public final class DType {
       DURATION_MILLISECONDS,
       DURATION_MICROSECONDS,
       DURATION_NANOSECONDS,
-      null, // DICTIONARY32
+      DICTIONARY32,
       STRING,
       LIST,
       null, // DECIMAL32
@@ -419,6 +420,10 @@ public final class DType {
    */
   public boolean isNestedType() {
     return NESTED_TYPE.contains(this.typeId);
+  }
+
+  public boolean isDictionaryType() {
+    return this.typeId == DTypeEnum.DICTIONARY32;
   }
 
   @Deprecated

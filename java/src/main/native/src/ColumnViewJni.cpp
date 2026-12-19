@@ -16,6 +16,8 @@
 #include <cudf/concatenate.hpp>
 #include <cudf/datetime.hpp>
 #include <cudf/detail/structs/utilities.hpp>
+#include <cudf/dictionary/dictionary_column_view.hpp>
+#include <cudf/dictionary/encode.hpp>
 #include <cudf/json/json.hpp>
 #include <cudf/lists/combine.hpp>
 #include <cudf/lists/contains.hpp>
@@ -3066,6 +3068,96 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_ColumnView_stringContainsMulti(
     auto const targets_column = cudf::strings_column_view(*targets_view);
     auto contains_results     = cudf::strings::contains_multiple(strings_column, targets_column);
     return cudf::jni::convert_table_for_return(env, std::move(contains_results));
+  }
+  JNI_CATCH(env, 0);
+}
+
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_decodeDictionary(JNIEnv* env,
+                                                                        jclass,
+                                                                        jlong view_handle)
+{
+  JNI_NULL_CHECK(env, view_handle, "column_view handle is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    auto const* cv = reinterpret_cast<cudf::column_view const*>(view_handle);
+    cudf::dictionary_column_view const dcv(*cv);
+    if (dcv.is_empty()) { return release_as_jlong(cudf::empty_like(dcv.keys())); }
+    if (dcv.keys_size() == 0) {
+      auto zero_idx = cudf::make_numeric_column(
+        cudf::data_type{cudf::type_id::INT32}, dcv.size(), cudf::mask_state::UNALLOCATED);
+      CUDF_CUDA_TRY(cudaMemsetAsync(zero_idx->mutable_view().data<int32_t>(),
+                                    0,
+                                    dcv.size() * sizeof(int32_t),
+                                    cudf::get_default_stream().get()));
+      auto gathered = cudf::gather(
+        cudf::table_view{{dcv.keys()}}, zero_idx->view(), cudf::out_of_bounds_policy::NULLIFY);
+      return release_as_jlong(std::move(gathered->release()[0]));
+    }
+    return release_as_jlong(cudf::dictionary::decode(dcv));
+  }
+  JNI_CATCH(env, 0);
+}
+
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_dictionaryMapKeys(JNIEnv* env,
+                                                                         jclass,
+                                                                         jlong dict_view_handle,
+                                                                         jlong mapped_keys_handle)
+{
+  JNI_NULL_CHECK(env, dict_view_handle, "dict view handle is null", 0);
+  JNI_NULL_CHECK(env, mapped_keys_handle, "mapped keys view handle is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    auto const* dict_cv   = reinterpret_cast<cudf::column_view const*>(dict_view_handle);
+    auto const* mapped_cv = reinterpret_cast<cudf::column_view const*>(mapped_keys_handle);
+    cudf::dictionary_column_view const dcv(*dict_cv);
+    if (dcv.is_empty()) { return release_as_jlong(cudf::empty_like(*mapped_cv)); }
+    if (mapped_cv->size() == 0) {
+      auto zero_idx = cudf::make_numeric_column(
+        cudf::data_type{cudf::type_id::INT32}, dcv.size(), cudf::mask_state::UNALLOCATED);
+      CUDF_CUDA_TRY(cudaMemsetAsync(zero_idx->mutable_view().data<int32_t>(),
+                                    0,
+                                    dcv.size() * sizeof(int32_t),
+                                    cudf::get_default_stream().get()));
+      auto gathered = cudf::gather(
+        cudf::table_view{{*mapped_cv}}, zero_idx->view(), cudf::out_of_bounds_policy::NULLIFY);
+      return release_as_jlong(std::move(gathered->release()[0]));
+    }
+    // Gather mapped_cv by the raw indices, then intersect validity with the parent dictionary column
+    auto const raw_indices = cudf::column_view(
+      dcv.indices().type(), dcv.size(), dcv.indices().head(), nullptr, 0, dcv.offset());
+    auto gathered_tbl = cudf::gather(cudf::table_view{{*mapped_cv}},
+                                     raw_indices,
+                                     dcv.has_nulls() ? cudf::out_of_bounds_policy::NULLIFY
+                                                     : cudf::out_of_bounds_policy::DONT_CHECK);
+    auto out_col = std::move(gathered_tbl->release()[0]);
+    if (dcv.has_nulls()) {
+      if (out_col->nullable()) {
+        auto [and_mask, and_nulls] =
+          cudf::bitmask_and(cudf::table_view{{dcv.parent(), out_col->view()}});
+        out_col->set_null_mask(std::move(and_mask), and_nulls);
+      } else {
+        out_col->set_null_mask(cudf::copy_bitmask(dcv.parent()), dcv.null_count());
+      }
+    }
+    return release_as_jlong(std::move(out_col));
+  }
+  JNI_CATCH(env, 0);
+}
+
+JNIEXPORT jlong JNICALL
+Java_ai_rapids_cudf_ColumnView_getDictionaryIndicesAnnotatedCvPointer(JNIEnv* env,
+                                                                      jclass,
+                                                                      jlong dict_view_handle)
+{
+  JNI_NULL_CHECK(env, dict_view_handle, "dict view handle is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    auto const* dict_cv = reinterpret_cast<cudf::column_view const*>(dict_view_handle);
+    cudf::dictionary_column_view const dcv(*dict_cv);
+    return ptr_as_jlong(new cudf::column_view(dcv.get_indices_annotated()));
   }
   JNI_CATCH(env, 0);
 }

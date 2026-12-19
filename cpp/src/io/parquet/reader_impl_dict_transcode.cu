@@ -272,37 +272,35 @@ class referenced_columns_collector : public ast::detail::expression_transformer 
 void reader_impl::prepare_dict_transcode(read_mode mode)
 {
   CUDF_FUNC_RANGE();
+  (void)mode;
 
   _dict_transcode_eligible.assign(_input_columns.size(), false);
 
   if (not has_output_dict_columns()) { return; }
 
-  // The fast path requires the whole column to live in a single subpass. For chunked / multi-pass
-  // reads (non-zero chunk or pass read limit) we skip it and let `finalize_output` produce the
-  // DICTIONARY32 columns via a post-hoc `dictionary::detail::encode` instead.
-  if (_output_chunk_read_limit != 0 or _input_pass_read_limit != 0) { return; }
-
-  // Skip the fast path if custom row bounds are in effect.
-  if (uses_custom_row_bounds(mode)) { return; }
+  // Skip the fast path if user-specified custom row bounds are in effect.
+  if (_options.skip_rows != 0 or _options.num_rows.has_value()) { return; }
 
   auto& pass    = *_pass_itm_data;
   auto& subpass = *pass.subpass;
 
-  if (pass.chunks.empty() or subpass.pages.size() == 0) { return; }
+  if (not subpass.single_subpass or pass.chunks.empty() or subpass.pages.size() == 0) { return; }
 
   // AST/JIT filters evaluate predicates on materialized STRING columns, so a column the filter
   // references stays off the fast path; `finalize_output` encodes its filtered STRING result to
   // DICTIONARY32 via the post-hoc `dictionary::detail::encode` fallback.
   auto const filter_columns =
-    referenced_columns_collector{_expr_conv.get_converted_expr(), _output_buffers.size()}.columns();
+    referenced_columns_collector{_expr_conv.get_converted_expr(), _output_buffers_template.size()}
+      .columns();
 
-  auto const elig = compute_dict_transcode_eligibility(pass, _input_columns, _output_buffers);
+  auto const elig =
+    compute_dict_transcode_eligibility(pass, _input_columns, _output_buffers_template);
   for (std::size_t i = 0; i < elig.size(); ++i) {
     auto const top_level_index = static_cast<std::size_t>(_input_columns[i].nesting[0]);
     // Respect binary output overrides before changing the buffer to INT32
     _dict_transcode_eligible[i] =
       elig[i].is_eligible() and
-      is_intermediate_column(_output_buffers[top_level_index], top_level_index) and
+      is_dict_transcode_candidate(_output_buffers_template[top_level_index], top_level_index) and
       not filter_columns[top_level_index];
   }
 
@@ -353,7 +351,9 @@ void reader_impl::prepare_dict_transcode(read_mode mode)
 }
 
 void reader_impl::assemble_dict_transcoded_columns(
-  std::vector<std::unique_ptr<column>>& out_columns, cudf::memory_resources mr)
+  std::vector<std::unique_ptr<column>>& out_columns,
+  row_range const& read_info,
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
@@ -458,16 +458,22 @@ void reader_impl::assemble_dict_transcoded_columns(
       // already-contiguous per-chunk indices (`indices_owner`) into a fresh buffer.
       auto const num_row_vals = static_cast<size_type>(indices_owner->size());
 
-      // Per-chunk row boundaries: chunk k occupies rows [chunk_row_offsets[k],
-      // chunk_row_offsets[k+1]).
+      // Per-chunk row boundaries within the current output chunk window `[win_begin, win_end)`.
       auto chunk_row_offsets =
         cudf::detail::make_pinned_vector_async<size_type>(chunk_indices.size() + 1, _stream);
       chunk_row_offsets[0] = 0;
+      auto const win_begin = read_info.skip_rows;
+      auto const win_end   = read_info.skip_rows + read_info.num_rows;
       std::transform(
         chunk_indices.begin(),
         chunk_indices.end(),
         chunk_row_offsets.begin() + 1,
-        [&](size_t chunk_idx) { return static_cast<size_type>(pass.chunks[chunk_idx].num_rows); });
+        [&](size_t chunk_idx) {
+          auto const& ck = pass.chunks[chunk_idx];
+          auto const c0  = std::clamp<size_t>(ck.start_row, win_begin, win_end);
+          auto const c1  = std::clamp<size_t>(ck.start_row + ck.num_rows, win_begin, win_end);
+          return static_cast<size_type>(c1 - c0);
+        });
       std::inclusive_scan(
         chunk_row_offsets.begin() + 1, chunk_row_offsets.end(), chunk_row_offsets.begin() + 1);
       CUDF_EXPECTS(chunk_row_offsets.back() == num_row_vals,

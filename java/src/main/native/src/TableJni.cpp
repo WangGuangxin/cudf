@@ -2170,6 +2170,8 @@ Java_ai_rapids_cudf_Table_readParquetFromDataSource(JNIEnv* env,
                                                     jbooleanArray j_col_binary_read,
                                                     jint unit,
                                                     jint overflow_policy,
+                                                    jobjectArray dict32_col_names,
+                                                    jboolean dict32_transcode_only,
                                                     jlong ds_handle)
 {
   JNI_NULL_CHECK(env, ds_handle, "no data source handle given", 0);
@@ -2188,6 +2190,11 @@ Java_ai_rapids_cudf_Table_readParquetFromDataSource(JNIEnv* env,
     auto builder = cudf::io::parquet_reader_options::builder(source);
     if (n_filter_col_names.size() > 0) {
       builder = builder.column_names(n_filter_col_names.as_cpp_vector());
+    }
+    if (dict32_col_names != nullptr) {
+      cudf::jni::native_jstringArray n_dict_cols(env, dict32_col_names);
+      builder = builder.dict32_encoded_columns(n_dict_cols.as_cpp_vector())
+                  .dict32_transcode_only(dict32_transcode_only == JNI_TRUE);
     }
 
     cudf::io::parquet_reader_options opts =
@@ -2209,7 +2216,9 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_readParquet(JNIEnv* env,
                                                                    jstring inputfilepath,
                                                                    jlongArray addrs_and_sizes,
                                                                    jint unit,
-                                                                   jint overflow_policy)
+                                                                   jint overflow_policy,
+                                                                   jobjectArray dict32_col_names,
+                                                                   jboolean dict32_transcode_only)
 {
   JNI_NULL_CHECK(env, j_col_binary_read, "null col_binary_read", 0);
   bool read_buffer = true;
@@ -2247,6 +2256,11 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_readParquet(JNIEnv* env,
     auto builder = cudf::io::parquet_reader_options::builder(source);
     if (n_filter_col_names.size() > 0) {
       builder = builder.column_names(n_filter_col_names.as_cpp_vector());
+    }
+    if (dict32_col_names != nullptr) {
+      cudf::jni::native_jstringArray n_dict_cols(env, dict32_col_names);
+      builder = builder.dict32_encoded_columns(n_dict_cols.as_cpp_vector())
+                  .dict32_transcode_only(dict32_transcode_only == JNI_TRUE);
     }
 
     cudf::io::parquet_reader_options opts =

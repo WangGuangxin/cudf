@@ -680,14 +680,7 @@ reader_impl::reader_impl(std::size_t chunk_read_limit,
     });
 
   initialize_output_dict_column_indices(options);
-
-  // The direct parquet-dict → DICTIONARY32 transcode fast path only supports single-pass,
-  // non-chunked reads.
-  if (has_output_dict_columns() and (chunk_read_limit != 0 or pass_read_limit != 0)) {
-    CUDF_LOG_WARN(
-      "DICTIONARY32 transcode fast path is currently not supported for chunked reading mode. "
-      "Falling back to encode after the read instead.");
-  }
+  _dict32_transcode_only = options.is_enabled_dict32_transcode_only();
 
   // Save the normalized output filter for `preprocess_file()` and `finalize_output()`.
   table_metadata metadata;
@@ -821,18 +814,22 @@ table_with_metadata reader_impl::read_chunk_internal(read_mode mode)
   auto& subpass         = *pass.subpass;
   auto const& read_info = subpass.output_chunk_read_info[subpass.current_output_chunk];
 
-  // If the caller asked for direct parquet-dict → DICTIONARY32 transcode, detect per-column
-  // eligibility and mutate `_output_buffers` / `subpass.pages` before we allocate column buffers
-  // or dispatch decode kernels. This has to happen before `preprocess_chunk_strings` /
-  // `allocate_columns` because those branch on `subpass.kernel_mask` and on `out_buf.type`.
-  prepare_dict_transcode(mode);
+  // Re-apply INT32 output buffer types for columns marked eligible during subpass setup, in case
+  // `read_chunk()` reset `_output_buffers` from `_output_buffers_template` between chunks.
+  for (std::size_t i = 0; i < _dict_transcode_eligible.size(); ++i) {
+    if (_dict_transcode_eligible[i]) {
+      _output_buffers[_input_columns[i].nesting[0]].type = data_type{type_id::INT32};
+    }
+  }
 
   // computes:
   // PageNestingInfo::batch_size for each level of nesting, for each page, taking row bounds into
   // account. PageInfo::skipped_values, which tells us where to start decoding in the input to
-  // respect the user bounds. It is only necessary to do this second pass if uses_custom_row_bounds
-  // is set (if the user has specified artificial bounds).
-  if (uses_custom_row_bounds(mode)) {
+  // respect the user bounds. It is only necessary to do this second pass if custom row bounds or
+  // sub-pass output chunking actually trimmed the pass bounds.
+  if (uses_custom_row_bounds(mode) and
+      ((pass.skip_rows != read_info.skip_rows) or (pass.num_rows != read_info.num_rows) or
+       _options.num_rows.has_value() or _options.skip_rows != 0)) {
     compute_page_sizes(subpass.pages,
                        pass.chunks,
                        subpass_page_mask_span(),
@@ -868,7 +865,7 @@ table_with_metadata reader_impl::read_chunk_internal(read_mode mode)
   // `prepare_dict_transcode`, the entries in `out_columns` are currently INT32 indices columns.
   // Assemble them into DICTIONARY32 columns here by attaching per-chunk keys; concatenate
   // remaps indices to the unified keys child.
-  assemble_dict_transcoded_columns(out_columns, intermediate_mr);
+  assemble_dict_transcoded_columns(out_columns, read_info, intermediate_mr);
 
   out_columns = cudf::structs::detail::enforce_null_consistency(
     std::move(out_columns), _stream, intermediate_mr.get_output_mr());
@@ -1072,6 +1069,7 @@ std::vector<std::unique_ptr<column>> reader_impl::filter_output_columns(
 {
   // Check if a column, indexed after any prepended columns, is to be dictionary encoded
   auto const is_dict_encoded = [&](size_type index) {
+    if (_dict32_transcode_only) { return false; }
     auto const i = static_cast<std::size_t>(index);
     return input.column(index).type().id() == type_id::STRING and i >= num_prepended_columns and
            _output_dict_column_indices.contains(i - num_prepended_columns);
@@ -1136,7 +1134,7 @@ std::unique_ptr<table> reader_impl::encode_output_dict_columns(std::unique_ptr<t
                                                                cuda::stream_ref stream,
                                                                cudf::memory_resources mr) const
 {
-  if (not has_output_dict_columns()) { return tbl; }
+  if (not has_output_dict_columns() or _dict32_transcode_only) { return tbl; }
   auto columns = tbl->release();
   for (auto const index : _output_dict_column_indices) {
     auto& col = columns[index + num_prepended_columns];
@@ -1147,21 +1145,23 @@ std::unique_ptr<table> reader_impl::encode_output_dict_columns(std::unique_ptr<t
   return std::make_unique<table>(std::move(columns));
 }
 
-bool reader_impl::is_intermediate_column(cudf::io::detail::inline_column_buffer const& buffer,
-                                         std::optional<size_t> top_level_index) const
+bool reader_impl::is_dict_transcode_candidate(cudf::io::detail::inline_column_buffer const& buffer,
+                                              std::optional<size_t> top_level_index) const
 {
   auto const is_string = buffer.type.id() == type_id::STRING;
-  // Check if a top-level STRING buffer is returned as binary (LIST<UINT8>). See
-  // output_column_schema
   auto const is_binary = is_string and top_level_index.has_value() and
                          (buffer.string_as_binary or not output_column_schema(*top_level_index)
                                                            .value_or(reader_column_schema{})
                                                            .is_enabled_convert_binary_to_strings());
-  // Check if we need to encode strings as dictionaries
-  auto const will_dict_encode_strings = is_string and not is_binary and
-                                        top_level_index.has_value() and
-                                        _output_dict_column_indices.contains(*top_level_index);
-  return will_dict_encode_strings;
+  return is_string and not is_binary and top_level_index.has_value() and
+         _output_dict_column_indices.contains(*top_level_index);
+}
+
+bool reader_impl::is_intermediate_column(cudf::io::detail::inline_column_buffer const& buffer,
+                                         std::optional<size_t> top_level_index) const
+{
+  if (_dict32_transcode_only) { return false; }
+  return is_dict_transcode_candidate(buffer, top_level_index);
 }
 
 std::optional<reader_column_schema> reader_impl::output_column_schema(size_t index) const

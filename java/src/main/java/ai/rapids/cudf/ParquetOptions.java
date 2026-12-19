@@ -41,6 +41,8 @@ public class ParquetOptions extends ColumnFilterOptions {
   private final DType unit;
   private final OverflowPolicy overflowPolicy;
   private final boolean[] readBinaryAsString;
+  private final String[] dict32EncodedColumns;
+  private final boolean dict32TranscodeOnly;
 
   private ParquetOptions(Builder builder) {
     super(builder);
@@ -50,6 +52,8 @@ public class ParquetOptions extends ColumnFilterOptions {
     for (int i = 0 ; i < builder.binaryAsStringColumns.size() ; i++) {
       readBinaryAsString[i] = builder.binaryAsStringColumns.get(i);
     }
+    dict32EncodedColumns = builder.dict32EncodedColumns;
+    dict32TranscodeOnly = builder.dict32TranscodeOnly;
   }
 
   DType timeUnit() {
@@ -64,6 +68,14 @@ public class ParquetOptions extends ColumnFilterOptions {
     return readBinaryAsString;
   }
 
+  String[] getDict32EncodedColumns() {
+    return dict32EncodedColumns;
+  }
+
+  boolean isDict32TranscodeOnly() {
+    return dict32TranscodeOnly;
+  }
+
   public static ParquetOptions.Builder builder() {
     return new Builder();
   }
@@ -72,6 +84,14 @@ public class ParquetOptions extends ColumnFilterOptions {
     private DType unit = DType.EMPTY;
     private OverflowPolicy overflowPolicy = OverflowPolicy.WRAP;
     final List<Boolean> binaryAsStringColumns = new ArrayList<>();
+    private String[] dict32EncodedColumns = null;
+    private boolean dict32TranscodeOnly = false;
+
+    public Builder withDict32EncodedColumns(boolean transcodeOnly, String... colNames) {
+      this.dict32EncodedColumns = (colNames == null) ? new String[0] : colNames.clone();
+      this.dict32TranscodeOnly = transcodeOnly;
+      return this;
+    }
 
     /**
      * Specify the time unit to use when returning timestamps.

@@ -212,7 +212,12 @@ class reader_impl {
    * @param mr Memory resources for the assembled columns
    */
   void assemble_dict_transcoded_columns(std::vector<std::unique_ptr<column>>& out_columns,
+                                        row_range const& read_info,
                                         cudf::memory_resources mr);
+
+  [[nodiscard]] bool is_dict_transcode_candidate(
+    cudf::io::detail::inline_column_buffer const& buffer,
+    std::optional<size_t> top_level_index) const;
 
   /**
    * @brief Whether any output column should be output as DICTIONARY32.
@@ -682,6 +687,7 @@ class reader_impl {
 
   // Indices of the output buffers to be output as DICTIONARY32 columns.
   std::unordered_set<std::size_t> _output_dict_column_indices;
+  bool _dict32_transcode_only{false};
 
   // LIBCUDF_PARQUET_NZ_MAP=0 turns off the nz map. Read here rather than in a constructor body
   // because `hybrid_scan_reader_impl` reaches this class through the default constructor.

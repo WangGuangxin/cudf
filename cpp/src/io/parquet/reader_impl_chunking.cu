@@ -387,6 +387,14 @@ void reader_impl::setup_next_subpass(read_mode mode)
   // pass level.
   if (is_first_subpass) { build_string_dict_indices(); }
 
+  // Detect direct Parquet-dict -> DICTIONARY32 transcode eligibility before `allocate_nesting_info`
+  // and `preprocess_subpass_pages` so eligible string columns use INT32 page nesting/chunk sizing
+  // and skip string-size preprocessing completely.
+  for (std::size_t i = 0; i < _output_buffers.size(); ++i) {
+    _output_buffers[i].type = _output_buffers_template[i].type;
+  }
+  prepare_dict_transcode(mode);
+
   // buffers needed by the decode kernels
   {
     // nesting information (sizes, etc) stored -per page-

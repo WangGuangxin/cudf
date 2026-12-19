@@ -117,6 +117,8 @@ class parquet_reader_options {
   bool _use_jit_filter = false;
   // Top-level string columns to output as DICT32 encoded columns: nullopt = none, empty = all
   std::optional<std::vector<std::string>> _dict32_encoded_columns;
+  // When true, only output DICTIONARY32 when direct Parquet-dict transcode succeeds
+  bool _dict32_transcode_only = false;
   // Whether column name matching is case sensitive. In case of multiple
   // case-insensitive matches, the first matched column is selected
   bool _case_sensitive_names = true;
@@ -370,6 +372,8 @@ class parquet_reader_options {
   {
     return _dict32_encoded_columns;
   }
+
+  [[nodiscard]] bool is_enabled_dict32_transcode_only() const { return _dict32_transcode_only; }
 
   /**
    * @brief Set a new source location
@@ -729,6 +733,8 @@ class parquet_reader_options {
   {
     _dict32_encoded_columns = std::move(col_names);
   }
+
+  void enable_dict32_transcode_only(bool val) { _dict32_transcode_only = val; }
 };
 
 /**
@@ -1060,6 +1066,12 @@ class parquet_reader_options_builder {
   parquet_reader_options_builder& dict32_encoded_columns(std::vector<std::string> col_names)
   {
     options.set_dict32_encoded_columns(std::move(col_names));
+    return *this;
+  }
+
+  parquet_reader_options_builder& dict32_transcode_only(bool val)
+  {
+    options.enable_dict32_transcode_only(val);
     return *this;
   }
 

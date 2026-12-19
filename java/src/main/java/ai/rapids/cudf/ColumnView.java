@@ -4663,6 +4663,12 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   private static native long toHex(long viewHandle);
 
+  private static native long decodeDictionary(long viewHandle);
+
+  private static native long dictionaryMapKeys(long dictViewHandle, long mappedKeysViewHandle);
+
+  static native long getDictionaryIndicesAnnotatedCvPointer(long dictViewHandle);
+
   /**
    * Native method to concatenate a list column of strings (each row is a list of strings),
    * concatenates the strings within each row and returns a single strings column result.
@@ -5880,6 +5886,11 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    */
   public HostColumnVector copyToHostAsync(Cuda.Stream stream,
                                           HostMemoryAllocator hostMemoryAllocator) {
+    if (isDictionary()) {
+      try (ColumnVector decoded = decodeDictionary()) {
+        return decoded.copyToHostAsync(stream, hostMemoryAllocator);
+      }
+    }
     try (NvtxRange toHost = new NvtxRange("toHostAsync", NvtxColor.BLUE)) {
       PendingHostCopy root = allocateHostCopyTree(this, hostMemoryAllocator, true);
       Throwable primary = null;
@@ -6000,5 +6011,37 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   public ColumnVector toHex() {
     assert getType().isIntegral() : "Only integers are supported";
     return new ColumnVector(toHex(this.getNativeView()));
+  }
+
+  public final boolean isDictionary() {
+    return getType().isDictionaryType();
+  }
+
+  public final ColumnView getDictionaryIndicesAnnotatedView() {
+    if (!isDictionary()) {
+      throw new IllegalArgumentException("Expected DICTIONARY32 column, got " + getType());
+    }
+    return new ColumnView(getDictionaryIndicesAnnotatedCvPointer(getNativeView()));
+  }
+
+  public final ColumnView getDictionaryKeysView() {
+    if (!isDictionary()) {
+      throw new IllegalArgumentException("Expected DICTIONARY32 column, got " + getType());
+    }
+    return new ColumnView(ColumnView.getChildCvPointer(getNativeView(), 1));
+  }
+
+  public final ColumnVector decodeDictionary() {
+    if (!isDictionary()) {
+      return copyToColumnVector();
+    }
+    return new ColumnVector(decodeDictionary(getNativeView()));
+  }
+
+  public final ColumnVector dictionaryMapKeys(ColumnView mappedKeys) {
+    if (!isDictionary()) {
+      throw new IllegalArgumentException("Expected DICTIONARY32 column, got " + getType());
+    }
+    return new ColumnVector(dictionaryMapKeys(getNativeView(), mappedKeys.getNativeView()));
   }
 }

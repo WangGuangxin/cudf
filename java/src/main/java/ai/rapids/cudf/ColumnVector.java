@@ -84,6 +84,29 @@ public final class ColumnVector extends ColumnView {
     incRefCountInternal(true);
   }
 
+  private ColumnVector(long viewHandle, ColumnVector owner) {
+    super(new OffHeapState(viewHandle, owner));
+    MemoryCleaner.register(this, offHeap);
+    this.refCount = 0;
+    incRefCountInternal(true);
+  }
+
+  public ColumnVector getDictionaryIndicesVector() {
+    if (!isDictionary()) {
+      throw new IllegalArgumentException("Expected DICTIONARY32 column, got " + getType());
+    }
+    long cvPtr = ColumnView.getDictionaryIndicesAnnotatedCvPointer(getNativeView());
+    return new ColumnVector(cvPtr, this);
+  }
+
+  public ColumnVector getDictionaryKeysVector() {
+    if (!isDictionary()) {
+      throw new IllegalArgumentException("Expected DICTIONARY32 column, got " + getType());
+    }
+    long cvPtr = ColumnView.getChildCvPointer(getNativeView(), 1);
+    return new ColumnVector(cvPtr, this);
+  }
+
   private static OffHeapState makeOffHeap(DType type, long rows, Optional<Long> nullCount,
       DeviceMemoryBuffer dataBuffer, DeviceMemoryBuffer validityBuffer,
       DeviceMemoryBuffer offsetBuffer) {
@@ -950,6 +973,7 @@ public final class ColumnVector extends ColumnView {
     private long viewHandle = 0;
     private volatile MemoryBuffer singleToClose;
     private volatile List<MemoryBuffer> toClose;
+    private volatile ColumnVector retainedOwner;
 
 
     /**
@@ -1007,6 +1031,13 @@ public final class ColumnVector extends ColumnView {
       this.singleToClose = contiguousBuffer;
     }
 
+    public OffHeapState(long viewHandle, ColumnVector owner) {
+      assert viewHandle != 0;
+      this.viewHandle = viewHandle;
+      owner.incRefCount();
+      this.retainedOwner = owner;
+    }
+
     public long getViewHandle() {
       if (viewHandle == 0) {
         viewHandle = ColumnVector.getNativeColumnView(columnHandle);
@@ -1047,6 +1078,10 @@ public final class ColumnVector extends ColumnView {
             buff.noWarnLeakExpected();
           }
         }
+      }
+      ColumnVector owner = retainedOwner;
+      if (owner != null) {
+        owner.offHeap.noWarnLeakExpected();
       }
     }
 
@@ -1104,6 +1139,21 @@ public final class ColumnVector extends ColumnView {
           }
         } finally {
           singleToClose = null;
+        }
+        neededCleanup = true;
+      }
+      ColumnVector owner = retainedOwner;
+      if (owner != null) {
+        try {
+          owner.close();
+        } catch (Throwable t) {
+          if (toThrow != null) {
+            toThrow.addSuppressed(t);
+          } else {
+            toThrow = t;
+          }
+        } finally {
+          retainedOwner = null;
         }
         neededCleanup = true;
       }

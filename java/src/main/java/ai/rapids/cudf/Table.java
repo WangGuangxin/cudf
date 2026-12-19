@@ -372,11 +372,14 @@ public final class Table implements AutoCloseable {
    */
   private static native long[] readParquet(String[] filterColumnNames, boolean[] binaryToString, String filePath,
                                            long[] addrsAndSizes, int timeUnit,
-                                           int overflowPolicy) throws CudfException;
+                                           int overflowPolicy, String[] dict32EncodedColumns,
+                                           boolean dict32TranscodeOnly) throws CudfException;
 
   private static native long[] readParquetFromDataSource(String[] filterColumnNames,
                                                          boolean[] binaryToString, int timeUnit,
                                                          int overflowPolicy,
+                                                         String[] dict32EncodedColumns,
+                                                         boolean dict32TranscodeOnly,
                                                          long dataSourceHandle) throws CudfException;
 
   /**
@@ -1388,7 +1391,8 @@ public final class Table implements AutoCloseable {
    */
   public static Table readParquet(ParquetOptions opts, File path) {
     return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
-        path.getAbsolutePath(), null, opts.timeUnit().typeId.getNativeId(), opts.timestampOverflowPolicy()));
+        path.getAbsolutePath(), null, opts.timeUnit().typeId.getNativeId(), opts.timestampOverflowPolicy(),
+        opts.getDict32EncodedColumns(), opts.isDict32TranscodeOnly()));
   }
 
   /**
@@ -1465,7 +1469,7 @@ public final class Table implements AutoCloseable {
     try {
       return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
           null, addrsSizes, opts.timeUnit().typeId.getNativeId(),
-          opts.timestampOverflowPolicy()));
+          opts.timestampOverflowPolicy(), opts.getDict32EncodedColumns(), opts.isDict32TranscodeOnly()));
     } finally {
       reachabilityFence(buffer);
     }
@@ -1488,7 +1492,7 @@ public final class Table implements AutoCloseable {
     try {
       return fromRowCountAndColumns(readParquet(opts.getIncludeColumnNames(), opts.getReadBinaryAsString(),
           null, addrsSizes, opts.timeUnit().typeId.getNativeId(),
-          opts.timestampOverflowPolicy()));
+          opts.timestampOverflowPolicy(), opts.getDict32EncodedColumns(), opts.isDict32TranscodeOnly()));
     } finally {
       reachabilityFence(buffers);
     }
@@ -1505,7 +1509,8 @@ public final class Table implements AutoCloseable {
     try {
       return fromRowCountAndColumns(readParquetFromDataSource(opts.getIncludeColumnNames(),
               opts.getReadBinaryAsString(), opts.timeUnit().typeId.getNativeId(),
-              opts.timestampOverflowPolicy(), dataSourceHandle));
+              opts.timestampOverflowPolicy(), opts.getDict32EncodedColumns(),
+              opts.isDict32TranscodeOnly(), dataSourceHandle));
     } finally {
       DataSourceHelper.destroyWrapperDataSource(dataSourceHandle);
     }

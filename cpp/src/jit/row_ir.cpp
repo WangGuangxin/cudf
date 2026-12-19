@@ -403,6 +403,7 @@ opcode as_opcode(ast::ast_operator op)
     case ast::ast_operator::CAST_TO_DECIMAL64: return opcode::CAST_TO_DECIMAL64;
     case ast::ast_operator::CAST_TO_DECIMAL128: return opcode::CAST_TO_DECIMAL128;
     case ast::ast_operator::RESCALE: return opcode::RESCALE;
+    case ast::ast_operator::CONDITIONAL: return opcode::IF_ELSE;
     default:
       CUDF_FAIL(std::format("Unrecognized operator type: {}.", static_cast<int>(op)),
                 std::runtime_error);

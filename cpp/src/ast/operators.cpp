@@ -281,6 +281,14 @@ cudf::data_type ast_operator_return_type(ast_operator op,
     // This is the input scale; callers must apply the operation's target scale.
     return operand_types.front();
   }
+  if (op == ast_operator::CONDITIONAL) {
+    CUDF_EXPECTS(operand_types.size() == 3 && operand_types[0].id() == cudf::type_id::BOOL8 &&
+                   operand_types[1] == operand_types[2] &&
+                   cudf::is_fixed_width(operand_types[1]),
+                 "CONDITIONAL requires (BOOL8, T, T) with fixed-width T.",
+                 cudf::data_type_error);
+    return operand_types[1];
+  }
   cudf::data_type result{cudf::type_id::EMPTY};
   switch (operand_types.size()) {
     case 1: {
@@ -377,6 +385,7 @@ std::string_view ast_operator_string(ast_operator op)
     case ast_operator::CAST_TO_DECIMAL64: return "CAST_TO_DECIMAL64";
     case ast_operator::CAST_TO_DECIMAL128: return "CAST_TO_DECIMAL128";
     case ast_operator::RESCALE: return "RESCALE";
+    case ast_operator::CONDITIONAL: return "CONDITIONAL";
     default: CUDF_FAIL("Unrecognized operator type.");
   }
 }

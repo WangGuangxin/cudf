@@ -563,6 +563,21 @@ class operation : public expression {
             expression const& right,
             std::optional<int32_t> expression_id = std::nullopt);
 
+  /**
+   * @brief Construct a new ternary operation object.
+   *
+   * @param op Operator
+   * @param cond Condition expression (first operand)
+   * @param true_val True-branch expression (second operand)
+   * @param false_val False-branch expression (third operand)
+   * @param expression_id Caller identifier reported on JIT evaluation failure
+   */
+  operation(ast_operator op,
+            expression const& cond,
+            expression const& true_val,
+            expression const& false_val,
+            std::optional<int32_t> expression_id = std::nullopt);
+
   // operation only stores references to expressions, so it does not accept r-value
   // references: the calling code must own the expressions.
   operation(ast_operator op,
@@ -583,6 +598,21 @@ class operation : public expression {
   operation(ast_operator op,
             expression const& left,
             expression&& right,
+            std::optional<int32_t> expression_id = std::nullopt) = delete;
+  operation(ast_operator op,
+            expression&& cond,
+            expression const& true_val,
+            expression const& false_val,
+            std::optional<int32_t> expression_id = std::nullopt) = delete;
+  operation(ast_operator op,
+            expression const& cond,
+            expression&& true_val,
+            expression const& false_val,
+            std::optional<int32_t> expression_id = std::nullopt) = delete;
+  operation(ast_operator op,
+            expression const& cond,
+            expression const& true_val,
+            expression&& false_val,
             std::optional<int32_t> expression_id = std::nullopt) = delete;
 
   /**

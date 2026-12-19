@@ -459,6 +459,65 @@ struct expression_evaluator {
     CUDF_UNREACHABLE("Unsupported type in operator().");
   }
 
+  template <typename ValT, typename ResultSubclass, typename T, bool result_has_nulls>
+    requires(!cuda::std::is_void_v<ValT>)
+  __device__ inline void evaluate_conditional(
+    expression_result<ResultSubclass, T, result_has_nulls>& output_object,
+    cudf::size_type const left_row_index,
+    cudf::size_type const right_row_index,
+    detail::device_data_reference const& cond_ref,
+    detail::device_data_reference const& true_ref,
+    detail::device_data_reference const& false_ref,
+    detail::device_data_reference const& output,
+    cudf::size_type const output_row_index,
+    IntermediateDataType<has_nulls>* thread_intermediate_storage) const
+  {
+    if constexpr (cudf::concepts::rep_layout_compatible<ValT> ||
+                  cuda::std::same_as<ValT, numeric::decimal32> ||
+                  cuda::std::same_as<ValT, numeric::decimal64>) {
+      auto const typed_cond =
+        resolve_input<bool>(cond_ref, thread_intermediate_storage, left_row_index, right_row_index);
+      bool const take_true = [&]() {
+        if constexpr (has_nulls) {
+          return typed_cond.has_value() && *typed_cond;
+        } else {
+          return typed_cond;
+        }
+      }();
+      auto const& chosen_ref = take_true ? true_ref : false_ref;
+      auto const val =
+        resolve_input<ValT>(chosen_ref, thread_intermediate_storage, left_row_index, right_row_index);
+      expression_output_handler{}.template resolve_output<ValT>(
+        output_object, output, output_row_index, thread_intermediate_storage, val);
+    } else {
+      CUDF_UNREACHABLE("Unsupported branch type in evaluate_conditional.");
+    }
+  }
+
+  template <typename ValT, typename ResultSubclass, typename T, bool result_has_nulls>
+    requires(cuda::std::is_void_v<ValT>)
+  __device__ inline void evaluate_conditional(
+    expression_result<ResultSubclass, T, result_has_nulls>&,
+    cudf::size_type const,
+    cudf::size_type const,
+    detail::device_data_reference const&,
+    detail::device_data_reference const&,
+    detail::device_data_reference const&,
+    detail::device_data_reference const&,
+    cudf::size_type const,
+    IntermediateDataType<has_nulls>*) const
+  {
+    CUDF_UNREACHABLE("Unsupported void branch type in evaluate_conditional.");
+  }
+
+  struct conditional_branch_dispatcher {
+    template <typename ValT, typename Evaluator, typename... Args>
+    __device__ inline void operator()(Evaluator const& eval, Args&&... args) const
+    {
+      eval.template evaluate_conditional<ValT>(cuda::std::forward<Args>(args)...);
+    }
+  };
+
   /**
    * @brief Evaluate an expression applied to a row.
    *
@@ -568,6 +627,42 @@ struct expression_evaluator {
                                                     output,
                                                     output_row_index,
                                                     op,
+                                                    thread_intermediate_storage);
+        }
+      } else if (arity == 3) {
+        auto const& cond_ref =
+          plan.data_references[plan.operator_source_indices[operator_source_index++]];
+        auto const& true_ref =
+          plan.data_references[plan.operator_source_indices[operator_source_index++]];
+        auto const& false_ref =
+          plan.data_references[plan.operator_source_indices[operator_source_index++]];
+        auto const& output =
+          plan.data_references[plan.operator_source_indices[operator_source_index++]];
+        if constexpr (has_complex_type) {
+          type_dispatcher(true_ref.data_type,
+                          conditional_branch_dispatcher{},
+                          *this,
+                          output_object,
+                          left_row_index,
+                          right_row_index,
+                          cond_ref,
+                          true_ref,
+                          false_ref,
+                          output,
+                          output_row_index,
+                          thread_intermediate_storage);
+        } else {
+          type_dispatcher<dispatch_void_if_complex>(true_ref.data_type,
+                                                    conditional_branch_dispatcher{},
+                                                    *this,
+                                                    output_object,
+                                                    left_row_index,
+                                                    right_row_index,
+                                                    cond_ref,
+                                                    true_ref,
+                                                    false_ref,
+                                                    output,
+                                                    output_row_index,
                                                     thread_intermediate_storage);
         }
       }

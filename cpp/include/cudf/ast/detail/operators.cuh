@@ -171,6 +171,8 @@ CUDF_HOST_DEVICE inline constexpr decltype(auto) ast_operator_dispatcher(ast_ope
         cuda::std::forward<Ts>(args)...);
     case ast_operator::RESCALE:
       return f.template operator()<ast_operator::RESCALE>(cuda::std::forward<Ts>(args)...);
+    case ast_operator::CONDITIONAL:
+      return f.template operator()<ast_operator::CONDITIONAL>(cuda::std::forward<Ts>(args)...);
     default: {
 #ifndef __CUDA_ARCH__
       CUDF_FAIL("Invalid operator.");

@@ -230,22 +230,33 @@ cudf::size_type expression_parser::visit(operation const& expr)
   auto end      = begin + operand_data_ref_indices.size();
   auto const operand_types = std::vector<cudf::data_type>(begin, end);
 
-  // Validate type_id's of operand data references match
-  // (decimal types with different scales are supported)
-  if (std::ranges::adjacent_find(operand_types, [](auto const& dt1, auto const& dt2) {
-        return dt1.id() != dt2.id();
-      }) != operand_types.cend()) {
-    CUDF_FAIL("An AST expression was provided non-matching operand types.");
-  }
-
-  // For decimal128, only comparison operators are supported. All other binary operators
-  // (e.g. ADD/SUB/MUL/DIV/MOD/PYMOD) return a decimal128 result whose 16-byte rep exceeds
-  // the IntermediateDataType limit and has no GPU kernel support.
   auto const op = expr.get_operator();
-  if (operand_types.size() == 2 && operand_types[0].id() == cudf::type_id::DECIMAL128 &&
-      !cudf::ast::detail::is_comparison_operator(op)) {
-    CUDF_FAIL("decimal128 is not supported for non-comparison binary AST operations.",
-              cudf::data_type_error);
+  if (op == ast_operator::CONDITIONAL) {
+    CUDF_EXPECTS(operand_types.size() == 3 && operand_types[0].id() == cudf::type_id::BOOL8 &&
+                   operand_types[1] == operand_types[2],
+                 "CONDITIONAL requires a BOOL8 condition and matching branch types.",
+                 cudf::data_type_error);
+    if (operand_types[1].id() == cudf::type_id::DECIMAL128 ||
+        !cudf::is_fixed_width(operand_types[1])) {
+      CUDF_FAIL("Unsupported branch type for CONDITIONAL AST operation.", cudf::data_type_error);
+    }
+  } else {
+    // Validate type_id's of operand data references match
+    // (decimal types with different scales are supported)
+    if (std::ranges::adjacent_find(operand_types, [](auto const& dt1, auto const& dt2) {
+          return dt1.id() != dt2.id();
+        }) != operand_types.cend()) {
+      CUDF_FAIL("An AST expression was provided non-matching operand types.");
+    }
+
+    // For decimal128, only comparison operators are supported. All other binary operators
+    // (e.g. ADD/SUB/MUL/DIV/MOD/PYMOD) return a decimal128 result whose 16-byte rep exceeds
+    // the IntermediateDataType limit and has no GPU kernel support.
+    if (operand_types.size() == 2 && operand_types[0].id() == cudf::type_id::DECIMAL128 &&
+        !cudf::ast::detail::is_comparison_operator(op)) {
+      CUDF_FAIL("decimal128 is not supported for non-comparison binary AST operations.",
+                cudf::data_type_error);
+    }
   }
 
   // Give back intermediate storage locations that are consumed by this operation

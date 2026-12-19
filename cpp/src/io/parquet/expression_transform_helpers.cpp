@@ -424,6 +424,10 @@ std::reference_wrapper<ast::expression const> row_filter_expression_converter::v
                  expr.get_operator(), new_operands.front(), expr.get_target_scale().value()})
              : _tree.push(ast::operation{expr.get_operator(), new_operands.front()});
   }
+  if (arity == 3) {
+    return _tree.push(
+      ast::operation{expr.get_operator(), new_operands[0], new_operands[1], new_operands[2]});
+  }
   return _tree.push(ast::operation{expr.get_operator(), new_operands.front(), new_operands.back()});
 }
 

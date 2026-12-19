@@ -58,6 +58,21 @@ operation::operation(ast_operator op,
                std::invalid_argument);
 }
 
+operation::operation(ast_operator op,
+                     expression const& cond,
+                     expression const& true_val,
+                     expression const& false_val,
+                     std::optional<int32_t> expression_id)
+  : expression{expression_id},
+    op{op},
+    operands{cond, true_val, false_val},
+    target_scale{std::nullopt}
+{
+  CUDF_EXPECTS(cudf::ast::detail::ast_operator_arity(op) == 3,
+               "The provided operator is not a ternary operator.",
+               std::invalid_argument);
+}
+
 std::vector<std::reference_wrapper<expression const>>
 detail::expression_transformer::visit_operands(
   std::span<std::reference_wrapper<expression const> const> operands)

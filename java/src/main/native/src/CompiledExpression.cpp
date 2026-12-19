@@ -126,6 +126,7 @@ enum class jni_serialized_expression_type : int8_t {
   BINARY_OPERATION      = 4,
   COLUMN_NAME_REFERENCE = 5,
   JIT_OPERATION         = 6,
+  TERNARY_OPERATION     = 7,
 };
 
 /**
@@ -451,6 +452,25 @@ cudf::ast::operation const& compile_binary_expression(cudf::jni::ast::compiled_e
   return compiled_expr.add_operation(ast_op, left_child, right_child);
 }
 
+cudf::ast::ast_operator jni_to_ternary_operator(jbyte jni_op_value)
+{
+  switch (jni_op_value) {
+    case 0: return cudf::ast::ast_operator::CONDITIONAL;
+    default: throw std::invalid_argument("unrecognized JNI AST ternary operator");
+  }
+}
+
+/** Decode a serialized AST ternary expression */
+cudf::ast::operation const& compile_ternary_expression(cudf::jni::ast::compiled_expr& compiled_expr,
+                                                       jni_serialized_ast& jni_ast)
+{
+  auto const ast_op                         = jni_to_ternary_operator(jni_ast.read_byte());
+  cudf::ast::expression const& cond_child   = compile_expression(compiled_expr, jni_ast);
+  cudf::ast::expression const& true_child   = compile_expression(compiled_expr, jni_ast);
+  cudf::ast::expression const& false_child  = compile_expression(compiled_expr, jni_ast);
+  return compiled_expr.add_operation(ast_op, cond_child, true_child, false_child);
+}
+
 /** Decode a serialized JIT AST expression */
 cudf::ast::expression const& compile_jit_expression(cudf::jni::ast::compiled_expr& compiled_expr,
                                                     jni_serialized_ast& jni_ast)
@@ -530,6 +550,8 @@ cudf::ast::expression const& compile_expression(cudf::jni::ast::compiled_expr& c
       return compile_unary_expression(compiled_expr, jni_ast);
     case jni_serialized_expression_type::BINARY_OPERATION:
       return compile_binary_expression(compiled_expr, jni_ast);
+    case jni_serialized_expression_type::TERNARY_OPERATION:
+      return compile_ternary_expression(compiled_expr, jni_ast);
     case jni_serialized_expression_type::JIT_OPERATION:
       return compile_jit_expression(compiled_expr, jni_ast);
     default: throw std::invalid_argument("data is not a serialized AST expression");

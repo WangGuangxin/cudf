@@ -75,6 +75,14 @@ class compiled_expr {
     return expressions.emplace<cudf::ast::operation>(op, left, right);
   }
 
+  cudf::ast::operation const& add_operation(cudf::ast::ast_operator op,
+                                            cudf::ast::expression const& cond,
+                                            cudf::ast::expression const& true_val,
+                                            cudf::ast::expression const& false_val)
+  {
+    return expressions.emplace<cudf::ast::operation>(op, cond, true_val, false_val);
+  }
+
   template <typename F>
   cudf::ast::expression const& add_jit_expression(F&& factory)
   {

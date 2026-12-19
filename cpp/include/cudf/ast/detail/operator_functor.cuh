@@ -104,6 +104,11 @@ struct operator_invoker<ast_operator::RESCALE> {
   }
 };
 
+template <>
+struct operator_invoker<ast_operator::CONDITIONAL> {
+  static constexpr auto arity = 3;
+};
+
 #undef CUDF_AST_OPERATOR_MAP
 
 /**

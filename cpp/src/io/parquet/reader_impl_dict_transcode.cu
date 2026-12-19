@@ -11,11 +11,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
-#include <cudf/detail/utilities/batched_memset.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
-#include <cudf/detail/utilities/execution_env.hpp>
-#include <cudf/detail/utilities/host_vector.hpp>
-#include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/dictionary/detail/encode.hpp>
 #include <cudf/dictionary/dictionary_factories.hpp>
 #include <cudf/reduction/detail/distinct_count.hpp>
@@ -26,7 +22,6 @@
 #include <cuda/iterator>
 #include <thrust/binary_search.h>
 #include <thrust/execution_policy.h>
-#include <thrust/for_each.h>
 
 #include <algorithm>
 #include <format>
@@ -34,7 +29,6 @@
 #include <numeric>
 #include <optional>
 #include <stdexcept>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -42,49 +36,23 @@ namespace cudf::io::parquet::detail {
 
 namespace {
 
-/**
- * @brief Whether a column chunk is a plain BYTE_ARRAY string chunk.
- *
- * Narrows `is_string_col` (parquet_gpu.hpp) to BYTE_ARRAY only: `is_string_col` also accepts
- * FIXED_LEN_BYTE_ARRAY, which is typically a binary payload and is excluded from transcode. This is
- * a string-type classifier -- one of several inputs to eligibility, not the eligibility decision.
- *
- * @param chunk The column chunk descriptor to classify
- * @return True if the chunk is a plain (non-categorical, non-decimal) BYTE_ARRAY string chunk
- */
 [[nodiscard]] bool is_byte_array_string_chunk(ColumnChunkDesc const& chunk)
 {
   return is_string_col(chunk) and chunk.physical_type == Type::BYTE_ARRAY;
 }
 
-/**
- * @brief Per-input-column eligibility flags for Parquet-dict → DICTIONARY32 transcode.
- *
- * Each column must satisfy all of these conditions to be eligible for direct transcode.
- */
 struct column_eligibility {
-  bool has_string_buffer = false;  ///< Output buffer is currently typed as STRING
-  bool has_any_chunk     = false;  ///< At least one chunk was seen for this column
-  bool all_chunks_string = true;   ///< Every chunk is a flat BYTE_ARRAY string chunk with a dict
-  bool all_pages_dict    = true;   ///< Every data page uses a dictionary encoding
+  bool has_string_buffer = false;
+  bool has_any_chunk     = false;
+  bool all_chunks_string = true;
+  bool all_pages_dict    = true;
 
-  /**
-   * @brief Whether the column satisfies every transcode-eligibility condition.
-   *
-   * @return True if the column is eligible for direct DICTIONARY32 transcode
-   */
   [[nodiscard]] bool is_eligible() const
   {
     return has_string_buffer and has_any_chunk and all_chunks_string and all_pages_dict;
   }
 };
 
-/**
- * @brief Fold a single chunk's properties into its column's eligibility state.
- *
- * @param e The per-column eligibility state to update in place
- * @param chunk The column chunk descriptor to classify
- */
 void update_from_chunk(column_eligibility& e, ColumnChunkDesc const& chunk)
 {
   e.has_any_chunk = true;
@@ -94,20 +62,6 @@ void update_from_chunk(column_eligibility& e, ColumnChunkDesc const& chunk)
   }
 }
 
-/**
- * @brief Compute per-input-column eligibility for Parquet-dict → DICTIONARY32 transcode.
- *
- * A column is eligible iff
- *  - the corresponding output buffer is currently typed as STRING (i.e. a flat string column),
- *  - every chunk of that column is a BYTE_ARRAY string chunk with a dictionary page,
- *  - every data page of every chunk of that column uses DICTIONARY encoding,
- *  - the chunk has a flat (non-list, non-nested) schema.
- *
- * @param pass The pass intermediate data holding host-side chunks and pages
- * @param input_columns The reader's input column descriptors
- * @param output_buffers The output column buffers (used to detect flat STRING columns)
- * @return A vector of per-input-column eligibility records, indexed by input column
- */
 [[nodiscard]] std::vector<column_eligibility> compute_dict_transcode_eligibility(
   pass_intermediate_data const& pass,
   std::vector<input_column_info> const& input_columns,
@@ -116,7 +70,6 @@ void update_from_chunk(column_eligibility& e, ColumnChunkDesc const& chunk)
   auto const num_input_cols = input_columns.size();
   std::vector<column_eligibility> elig(num_input_cols);
 
-  // Mark columns whose output buffer is a flat string column.
   std::transform(
     input_columns.begin(), input_columns.end(), elig.begin(), [&](input_column_info const& col) {
       column_eligibility e{};
@@ -125,14 +78,11 @@ void update_from_chunk(column_eligibility& e, ColumnChunkDesc const& chunk)
       return e;
     });
 
-  // Fold per-chunk info into the per-column eligibility flags.
   for (auto const& chunk : pass.chunks) {
     auto const col_idx = chunk.src_col_index;
     update_from_chunk(elig[col_idx], chunk);
   }
 
-  // Any non-dictionary data-page encoding disqualifies the whole column. Dictionary pages
-  // themselves (PAGEINFO_FLAGS_DICTIONARY) are skipped since they are not data pages.
   for (auto const& page : pass.pages) {
     if ((page.flags & PAGEINFO_FLAGS_DICTIONARY) != 0) { continue; }
     auto const chunk_idx = page.chunk_idx;
@@ -143,15 +93,6 @@ void update_from_chunk(column_eligibility& e, ColumnChunkDesc const& chunk)
   return elig;
 }
 
-/**
- * @brief Build a STRING keys column from a chunk's dictionary entries.
- *
- * @param begin Pointer to the first `string_index_pair` entry for this chunk's dictionary
- * @param entry_count Number of dictionary entries (keys) for this chunk
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Memory resources used to allocate temporary and returned column device memory
- * @return A STRING column holding this chunk's dictionary keys (empty if `entry_count <= 0`)
- */
 [[nodiscard]] std::unique_ptr<column> make_keys_column_from_index_pairs(
   string_index_pair const* begin,
   size_type entry_count,
@@ -162,20 +103,14 @@ void update_from_chunk(column_eligibility& e, ColumnChunkDesc const& chunk)
   return cudf::strings::detail::make_strings_column(begin, begin + entry_count, stream, mr);
 }
 
-/**
- * @brief Gathers one column's stacked keys out of the shared `pass.str_dict_index` buffer.
- *
- * Maps a stacked-key position in `[0, total_keys)` to its `string_index_pair`.
- * Fed through a counting-transform iterator.
- */
 struct stacked_key_gather_fn {
   string_index_pair const* str_dict_index;
-  cudf::device_span<size_type const> key_counts_prefix;  ///< size num_chunks + 1
-  cudf::device_span<size_type const> key_base_offsets;   ///< size num_chunks
+  cudf::device_span<size_type const> key_counts_prefix;
+  cudf::device_span<size_type const> key_base_offsets;
 
   __device__ string_index_pair operator()(size_type stacked_pos) const
   {
-    auto const it = thrust::upper_bound(
+    auto const it    = thrust::upper_bound(
       thrust::seq, key_counts_prefix.begin(), key_counts_prefix.end(), stacked_pos);
     auto const k     = static_cast<size_type>(it - key_counts_prefix.begin() - 1);
     auto const local = stacked_pos - key_counts_prefix[k];
@@ -183,49 +118,149 @@ struct stacked_key_gather_fn {
   }
 };
 
-/**
- * @brief Remap each row's dictionary index onto the deduplicated key space (in place).
- *
- * Each input row's decoded index is local to its own row group's dictionary. This function shifts
- * that index to point at the correct entry in the compact, unique keys column. Done in place, in
- * one pass over the rows, in lieu of `cudf::dictionary::detail::concatenate`.
- *
- * @param indices INT32 index buffer (one entry per row), mutated in place
- * @param row_offsets Per-chunk row boundaries `[offsets[k], offsets[k+1])`, size num_chunks+1
- * @param key_counts_prefix Per-chunk key-prefix offsets into the stacked key space, size
- * num_chunks+1
- * @param stacked_to_unique Map from stacked-key position to compact unique-key index
- * @param stream CUDA stream used for the kernel launch
- * @param mr Memory resources used to allocate temporary device memory
- */
-void remap_dict_indices_by_chunk(cudf::device_span<int32_t> indices,
-                                 cudf::device_span<size_type const> row_offsets,
-                                 cudf::device_span<size_type const> key_counts_prefix,
-                                 cudf::device_span<int32_t const> stacked_to_unique,
-                                 cuda::stream_ref stream,
-                                 cudf::memory_resources mr)
+constexpr int MAX_FAST_DICT_CHUNKS = 64;
+constexpr int MAX_FAST_DICT_KEYS   = 1024;
+
+__device__ __forceinline__ int cmp_index_pair(string_index_pair const& a,
+                                              string_index_pair const& b)
 {
-  thrust::for_each(
-    cudf::detail::exec_policy_nosync(stream, mr),
-    cuda::counting_iterator<size_type>{0},
-    cuda::counting_iterator{static_cast<size_type>(indices.size())},
-    [row_offsets, key_counts_prefix, stacked_to_unique, indices] __device__(size_type row) -> void {
-      // Chunk owning `row` is the last offset <= row.
-      auto const it = thrust::upper_bound(thrust::seq, row_offsets.begin(), row_offsets.end(), row);
-      auto const k  = static_cast<size_type>(it - row_offsets.begin() - 1);
-      // Guard for all-null case.
-      if (key_counts_prefix[k] == key_counts_prefix[k + 1]) {
-        indices[row] = 0;
-        return;
-      }
-      auto const stacked_pos = key_counts_prefix[k] + indices[row];
-      indices[row]           = stacked_to_unique[stacked_pos];
-    });
+  auto const n = a.second < b.second ? a.second : b.second;
+  for (size_type i = 0; i < n; ++i) {
+    auto const ca = static_cast<uint8_t>(a.first[i]);
+    auto const cb = static_cast<uint8_t>(b.first[i]);
+    if (ca != cb) { return ca < cb ? -1 : 1; }
+  }
+  return (a.second < b.second) ? -1 : (a.second > b.second ? 1 : 0);
 }
 
-/**
- * @brief Collects the output columns an AST filter expression references.
- */
+CUDF_KERNEL void __launch_bounds__(256)
+  compact_small_dict_keys_kernel(string_index_pair const* __restrict__ str_dict_index,
+                                 int num_chunks,
+                                 cuda::std::array<size_type, MAX_FAST_DICT_CHUNKS> base_offsets,
+                                 cuda::std::array<size_type, MAX_FAST_DICT_CHUNKS + 1> counts_prefix,
+                                 int32_t* __restrict__ out_remap,
+                                 string_index_pair* __restrict__ out_unique_pairs,
+                                 size_type* __restrict__ out_meta)
+{
+  __shared__ string_index_pair sh_all[MAX_FAST_DICT_KEYS];
+  __shared__ uint16_t sh_uniq_idx[MAX_FAST_DICT_KEYS];
+  __shared__ uint16_t sh_sorted_idx[MAX_FAST_DICT_KEYS];
+  __shared__ uint8_t sh_first[MAX_FAST_DICT_KEYS];
+  __shared__ int sh_num_uniq;
+
+  int const tid        = static_cast<int>(threadIdx.x);
+  int const total_keys = static_cast<int>(counts_prefix[num_chunks]);
+
+  for (int p = tid; p < total_keys; p += 256) {
+    int lo = 0, hi = num_chunks;
+    while (lo + 1 < hi) {
+      int const mid = (lo + hi) >> 1;
+      if (counts_prefix[mid] <= p) {
+        lo = mid;
+      } else {
+        hi = mid;
+      }
+    }
+    sh_all[p] = str_dict_index[base_offsets[lo] + (p - counts_prefix[lo])];
+  }
+  __syncthreads();
+
+  for (int p = tid; p < total_keys; p += 256) {
+    auto const cur = sh_all[p];
+    bool dup       = false;
+    for (int q = 0; q < p; ++q) {
+      if (cur.second == sh_all[q].second && cmp_index_pair(cur, sh_all[q]) == 0) {
+        dup = true;
+        break;
+      }
+    }
+    sh_first[p] = dup ? 0U : 1U;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    int u = 0;
+    for (int p = 0; p < total_keys; ++p) {
+      if (sh_first[p] != 0U) { sh_uniq_idx[u++] = static_cast<uint16_t>(p); }
+    }
+    sh_num_uniq = u;
+  }
+  __syncthreads();
+
+  int const num_uniq = sh_num_uniq;
+  for (int u = tid; u < num_uniq; u += 256) {
+    auto const cur_idx = sh_uniq_idx[u];
+    auto const cur     = sh_all[cur_idx];
+    int rank           = 0;
+    for (int v = 0; v < num_uniq; ++v) {
+      if (v != u && cmp_index_pair(sh_all[sh_uniq_idx[v]], cur) < 0) { ++rank; }
+    }
+    sh_sorted_idx[rank] = cur_idx;
+  }
+  __syncthreads();
+
+  for (int u = tid; u < num_uniq; u += 256) {
+    out_unique_pairs[u] = sh_all[sh_sorted_idx[u]];
+  }
+
+  for (int p = tid; p < total_keys; p += 256) {
+    auto const cur = sh_all[p];
+    int lo = 0, hi = num_uniq - 1, found = 0;
+    while (lo <= hi) {
+      int const mid = (lo + hi) >> 1;
+      int const c   = cmp_index_pair(sh_all[sh_sorted_idx[mid]], cur);
+      if (c == 0) {
+        found = mid;
+        break;
+      } else if (c < 0) {
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    out_remap[p] = found;
+  }
+
+  if (tid == 0) {
+    size_type total_chars = 0;
+    for (int u = 0; u < num_uniq; ++u) {
+      total_chars += sh_all[sh_sorted_idx[u]].second;
+    }
+    out_meta[0] = static_cast<size_type>(num_uniq);
+    out_meta[1] = total_chars;
+  }
+}
+
+CUDF_KERNEL void __launch_bounds__(256)
+  materialize_small_dict_strings_kernel(int num_uniq,
+                                        string_index_pair const* __restrict__ unique_pairs,
+                                        size_type* __restrict__ out_offsets,
+                                        char* __restrict__ out_chars)
+{
+  __shared__ size_type sh_offs[MAX_FAST_DICT_KEYS + 1];
+  int const tid = static_cast<int>(threadIdx.x);
+  if (tid == 0) {
+    size_type cur = 0;
+    sh_offs[0]    = 0;
+    for (int u = 0; u < num_uniq; ++u) {
+      cur += unique_pairs[u].second;
+      sh_offs[u + 1] = cur;
+    }
+  }
+  __syncthreads();
+
+  for (int u = tid; u <= num_uniq; u += 256) {
+    out_offsets[u] = sh_offs[u];
+  }
+  for (int u = tid; u < num_uniq; u += 256) {
+    auto const pair = unique_pairs[u];
+    char* dst       = out_chars + sh_offs[u];
+    for (size_type b = 0; b < pair.second; ++b) {
+      dst[b] = pair.first[b];
+    }
+  }
+}
+
 class referenced_columns_collector : public ast::detail::expression_transformer {
  public:
   referenced_columns_collector(std::optional<std::reference_wrapper<ast::expression const>> expr,
@@ -274,11 +309,16 @@ void reader_impl::prepare_dict_transcode(read_mode mode)
   CUDF_FUNC_RANGE();
   (void)mode;
 
-  _dict_transcode_eligible.assign(_input_columns.size(), false);
+  auto const num_input_cols = _input_columns.size();
+  _dict_transcode_eligible.assign(num_input_cols, false);
+  _dict_transcode_index_types.assign(num_input_cols, data_type{type_id::INT32});
+  _dict_transcode_keys.clear();
+  _dict_transcode_keys.resize(num_input_cols);
+  _dict_transcode_remaps.clear();
+  _dict_transcode_remaps.resize(num_input_cols);
 
   if (not has_output_dict_columns()) { return; }
 
-  // Skip the fast path if user-specified custom row bounds are in effect.
   if (_options.skip_rows != 0 or _options.num_rows.has_value()) { return; }
 
   auto& pass    = *_pass_itm_data;
@@ -286,9 +326,6 @@ void reader_impl::prepare_dict_transcode(read_mode mode)
 
   if (not subpass.single_subpass or pass.chunks.empty() or subpass.pages.size() == 0) { return; }
 
-  // AST/JIT filters evaluate predicates on materialized STRING columns, so a column the filter
-  // references stays off the fast path; `finalize_output` encodes its filtered STRING result to
-  // DICTIONARY32 via the post-hoc `dictionary::detail::encode` fallback.
   auto const filter_columns =
     referenced_columns_collector{_expr_conv.get_converted_expr(), _output_buffers_template.size()}
       .columns();
@@ -297,29 +334,17 @@ void reader_impl::prepare_dict_transcode(read_mode mode)
     compute_dict_transcode_eligibility(pass, _input_columns, _output_buffers_template);
   for (std::size_t i = 0; i < elig.size(); ++i) {
     auto const top_level_index = static_cast<std::size_t>(_input_columns[i].nesting[0]);
-    // Respect binary output overrides before changing the buffer to INT32
     _dict_transcode_eligible[i] =
       elig[i].is_eligible() and
       is_dict_transcode_candidate(_output_buffers_template[top_level_index], top_level_index) and
       not filter_columns[top_level_index];
   }
 
-  auto const num_eligible =
-    std::count(_dict_transcode_eligible.begin(), _dict_transcode_eligible.end(), true);
-  if (num_eligible == 0) { return; }
+  if (std::none_of(_dict_transcode_eligible.begin(), _dict_transcode_eligible.end(), std::identity{})) {
+    return;
+  }
 
-  auto const num_input_cols = _input_columns.size();
-
-  // Change the output buffer type for eligible columns from STRING → INT32.
-  std::for_each(
-    cuda::counting_iterator<size_t>{0}, cuda::counting_iterator{num_input_cols}, [&](size_t i) {
-      if (not _dict_transcode_eligible[i]) { return; }
-      auto& out_buf = _output_buffers[_input_columns[i].nesting[0]];
-      out_buf.type  = data_type{type_id::INT32};
-    });
-
-  // Rewrite per-page `kernel_mask` for eligible columns on the host subpass pages from
-  // STRING_DICT → DICT_INT32, then H2D so the device pages agree.
+  // Rewrite eligible data pages from STRING_DICT -> DICT_INT32 first; bail out if none matched.
   bool any_rewritten = false;
   std::for_each(subpass.pages.host_begin(), subpass.pages.host_end(), [&](PageInfo& page) {
     if ((page.flags & PAGEINFO_FLAGS_DICTIONARY) != 0) { return; }
@@ -332,15 +357,202 @@ void reader_impl::prepare_dict_transcode(read_mode mode)
     }
   });
 
-  // No page was actually rewritten. Clear the eligibility flags so the member reflects the true
-  // "inactive" state.
   if (not any_rewritten) {
-    _dict_transcode_eligible.assign(_input_columns.size(), false);
+    _dict_transcode_eligible.assign(num_input_cols, false);
     return;
   }
 
-  // Push the rewritten `kernel_mask`s back to device so subsequent decode kernels dispatch
-  // correctly.
+  auto const key_mr = _expr_conv.get_converted_expr().has_value() ? _mr.as_temporary() : _mr;
+
+  std::vector<size_type> chunk_dict_key_counts(pass.chunks.size(), 0);
+  for (auto const& page : pass.pages) {
+    if ((page.flags & PAGEINFO_FLAGS_DICTIONARY) == 0) { continue; }
+    auto const chunk_idx = page.chunk_idx;
+    if (chunk_idx < 0 or static_cast<size_t>(chunk_idx) >= pass.chunks.size()) { continue; }
+    if (pass.chunks[chunk_idx].dict_page == nullptr) { continue; }
+    chunk_dict_key_counts[chunk_idx] = static_cast<size_type>(page.num_input_values);
+  }
+
+  std::vector<std::vector<size_t>> chunks_by_input_col(num_input_cols);
+  for (size_t c = 0; c < pass.chunks.size(); ++c) {
+    auto const col = pass.chunks[c].src_col_index;
+    if (col >= 0 and static_cast<size_t>(col) < num_input_cols) {
+      chunks_by_input_col[col].push_back(c);
+    }
+  }
+
+  // Pre-build unique dictionary keys and per-chunk remap tables BEFORE `decode_page_data` so the
+  // Parquet RLE page decoder writes compact remapped INT8 / INT16 / INT32 indices in one single pass.
+  for (size_t i = 0; i < num_input_cols; ++i) {
+    if (not _dict_transcode_eligible[i]) { continue; }
+    auto const& chunk_indices = chunks_by_input_col[i];
+    if (chunk_indices.empty()) {
+      _dict_transcode_eligible[i] = false;
+      continue;
+    }
+
+    std::vector<size_type> chunk_key_counts(chunk_indices.size());
+    std::transform(chunk_indices.begin(),
+                   chunk_indices.end(),
+                   chunk_key_counts.begin(),
+                   [&](size_t chunk_idx) { return chunk_dict_key_counts[chunk_idx]; });
+
+    std::unique_ptr<column> unique_keys;
+    std::unique_ptr<column> stacked_to_unique;
+
+    std::vector<size_type> key_counts_prefix(chunk_indices.size() + 1, 0);
+    std::inclusive_scan(
+      chunk_key_counts.begin(), chunk_key_counts.end(), key_counts_prefix.begin() + 1);
+    auto const total_keys = key_counts_prefix.back();
+
+    auto const key_offset_of = [&](size_t k) {
+      return static_cast<size_type>(pass.chunks[chunk_indices[k]].str_dict_index -
+                                    pass.str_dict_index.data());
+    };
+
+    if (total_keys > 0 && total_keys <= MAX_FAST_DICT_KEYS &&
+        chunk_indices.size() <= static_cast<size_t>(MAX_FAST_DICT_CHUNKS)) {
+      cuda::std::array<size_type, MAX_FAST_DICT_CHUNKS> base_arr{};
+      cuda::std::array<size_type, MAX_FAST_DICT_CHUNKS + 1> pref_arr{};
+      for (size_t k = 0; k < chunk_indices.size(); ++k) {
+        base_arr[k] = key_offset_of(k);
+        pref_arr[k] = key_counts_prefix[k];
+      }
+      pref_arr[chunk_indices.size()] = total_keys;
+
+      stacked_to_unique = cudf::make_numeric_column(
+        data_type{type_id::INT32}, total_keys, mask_state::UNALLOCATED, _stream, key_mr);
+      cuda::device_buffer<string_index_pair> d_unique_pairs(
+        _stream, key_mr.get_temporary_mr(), total_keys, cuda::no_init);
+      cuda::device_buffer<size_type> d_meta(_stream, key_mr.get_temporary_mr(), 2, cuda::no_init);
+
+      compact_small_dict_keys_kernel<<<1, 256, 0, _stream.get()>>>(
+        pass.str_dict_index.data(),
+        static_cast<int>(chunk_indices.size()),
+        base_arr,
+        pref_arr,
+        stacked_to_unique->mutable_view().data<int32_t>(),
+        d_unique_pairs.data(),
+        d_meta.data());
+
+      std::array<size_type, 2> h_meta{0, 0};
+      cudf::detail::cuda_memcpy(
+        cudf::host_span<size_type>{h_meta.data(), h_meta.size()},
+        cudf::device_span<size_type const>{d_meta.data(), 2},
+        _stream);
+
+      auto const num_uniq    = h_meta[0];
+      auto const total_chars = h_meta[1];
+      if (num_uniq <= 0) {
+        unique_keys = cudf::make_empty_column(data_type{type_id::STRING});
+      } else {
+        auto offsets_col = cudf::make_numeric_column(data_type{type_id::INT32},
+                                                     num_uniq + 1,
+                                                     mask_state::UNALLOCATED,
+                                                     _stream,
+                                                     key_mr.get_output_mr());
+        cuda::device_buffer<char> chars_buf(
+          _stream, key_mr.get_output_mr(), static_cast<size_t>(total_chars), cuda::no_init);
+        materialize_small_dict_strings_kernel<<<1, 256, 0, _stream.get()>>>(
+          num_uniq,
+          d_unique_pairs.data(),
+          offsets_col->mutable_view().data<size_type>(),
+          chars_buf.data());
+        unique_keys = cudf::make_strings_column(
+          num_uniq,
+          std::move(offsets_col),
+          std::move(chars_buf),
+          0,
+          cudf::create_null_mask(0, mask_state::UNALLOCATED, _stream, key_mr.get_output_mr()));
+      }
+
+      auto const* remap_base = stacked_to_unique->view().data<int32_t>();
+      for (size_t k = 0; k < chunk_indices.size(); ++k) {
+        pass.chunks[chunk_indices[k]].dict_remap = remap_base + key_counts_prefix[k];
+      }
+    } else if (chunk_indices.size() == 1) {
+      auto keys = make_keys_column_from_index_pairs(
+        pass.chunks[chunk_indices[0]].str_dict_index, chunk_key_counts[0], _stream, key_mr);
+      auto const num_distinct_keys = cudf::detail::distinct_count(
+        keys->view(), null_policy::INCLUDE, nan_policy::NAN_IS_VALID, _stream, key_mr.as_temporary());
+      if (num_distinct_keys == keys->size()) {
+        unique_keys = std::move(keys);
+      }
+    }
+
+    if (unique_keys == nullptr) {
+      auto const contiguous =
+        chunk_indices.size() == 1 or
+        std::all_of(cuda::counting_iterator<size_t>{0},
+                    cuda::counting_iterator{chunk_indices.size() - 1},
+                    [&](size_t k) {
+                      return key_offset_of(k + 1) == key_offset_of(k) + chunk_key_counts[k];
+                    });
+
+      std::unique_ptr<column> stacked_keys_owner;
+      if (contiguous) {
+        stacked_keys_owner = make_keys_column_from_index_pairs(
+          pass.chunks[chunk_indices[0]].str_dict_index, total_keys, _stream, key_mr.as_temporary());
+      } else {
+        std::vector<size_type> key_base_offsets(chunk_indices.size());
+        for (size_t k = 0; k < chunk_indices.size(); ++k) {
+          key_base_offsets[k] = key_offset_of(k);
+        }
+        cuda::device_buffer<size_type> d_key_counts_prefix(
+          _stream, key_mr.get_temporary_mr(), key_counts_prefix.size(), cuda::no_init);
+        cuda::device_buffer<size_type> d_key_base_offsets(
+          _stream, key_mr.get_temporary_mr(), key_base_offsets.size(), cuda::no_init);
+        cudf::detail::cuda_memcpy<size_type>(
+          cudf::device_span<size_type>{d_key_counts_prefix.data(), d_key_counts_prefix.size()},
+          cudf::host_span<size_type const>{key_counts_prefix},
+          _stream);
+        cudf::detail::cuda_memcpy<size_type>(
+          cudf::device_span<size_type>{d_key_base_offsets.data(), d_key_base_offsets.size()},
+          cudf::host_span<size_type const>{key_base_offsets},
+          _stream);
+        auto const keys_begin = cudf::detail::make_counting_transform_iterator(
+          size_type{0},
+          stacked_key_gather_fn{pass.str_dict_index.data(),
+                                cudf::device_span<size_type const>{d_key_counts_prefix.data(),
+                                                                   d_key_counts_prefix.size()},
+                                cudf::device_span<size_type const>{d_key_base_offsets.data(),
+                                                                   d_key_base_offsets.size()}});
+        stacked_keys_owner = cudf::strings::detail::make_strings_column(
+          keys_begin, keys_begin + total_keys, _stream, key_mr.as_temporary());
+      }
+
+      auto encoded = cudf::dictionary::detail::encode(
+        stacked_keys_owner->view(), data_type{type_id::INT32}, _stream, key_mr);
+      auto encoded_contents = encoded->release();
+      stacked_to_unique =
+        std::move(encoded_contents.children[dictionary_column_view::indices_column_index]);
+      unique_keys =
+        std::move(encoded_contents.children[dictionary_column_view::keys_column_index]);
+
+      auto const* remap_base = stacked_to_unique->view().data<int32_t>();
+      for (size_t k = 0; k < chunk_indices.size(); ++k) {
+        pass.chunks[chunk_indices[k]].dict_remap = remap_base + key_counts_prefix[k];
+      }
+    }
+
+    auto const num_unique = unique_keys->size();
+    auto const [idx_type, idx_width] = [&]() -> std::pair<data_type, uint8_t> {
+      if (num_unique <= 127) { return {data_type{type_id::INT8}, uint8_t{1}}; }
+      if (num_unique <= 32767) { return {data_type{type_id::INT16}, uint8_t{2}}; }
+      return {data_type{type_id::INT32}, uint8_t{4}};
+    }();
+
+    for (size_t const chunk_idx : chunk_indices) {
+      pass.chunks[chunk_idx].dict_index_width = idx_width;
+    }
+
+    _dict_transcode_index_types[i]                     = idx_type;
+    _output_buffers[_input_columns[i].nesting[0]].type = idx_type;
+    _dict_transcode_keys[i]                            = std::move(unique_keys);
+    _dict_transcode_remaps[i]                          = std::move(stacked_to_unique);
+  }
+
+  pass.chunks.host_to_device_async(_stream);
   subpass.pages.host_to_device_async(_stream);
   subpass.kernel_mask = std::transform_reduce(
     subpass.pages.host_begin(),
@@ -356,226 +568,30 @@ void reader_impl::assemble_dict_transcoded_columns(
   cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
+  (void)read_info;
 
   if (_pass_itm_data == nullptr) { return; }
 
-  // Nothing to assemble unless `prepare_dict_transcode` marked at least one column eligible.
-  if (std::none_of(_dict_transcode_eligible.begin(),
-                   _dict_transcode_eligible.end(),
-                   [](bool eligible) { return eligible; })) {
+  if (std::none_of(_dict_transcode_eligible.begin(), _dict_transcode_eligible.end(), std::identity{})) {
     return;
   }
 
-  auto const& pass = *_pass_itm_data;
+  auto const& pass    = *_pass_itm_data;
+  auto const& subpass = *pass.subpass;
+  auto const is_last_output_chunk =
+    (subpass.current_output_chunk + 1 >= subpass.output_chunk_read_info.size());
 
-  // Keys are materialized per eligible column.
-
-  // Pre-pass 1: Map each chunk to its dictionary page's key count.
-  // Chunks without a dictionary page keep a count of 0.
-  std::vector<size_type> chunk_dict_key_counts(pass.chunks.size(), 0);
-  for (auto const& page : pass.pages) {
-    if ((page.flags & PAGEINFO_FLAGS_DICTIONARY) == 0) { continue; }
-    auto const chunk_idx = page.chunk_idx;
-    if (chunk_idx < 0 or static_cast<size_t>(chunk_idx) >= pass.chunks.size()) { continue; }
-    if (pass.chunks[chunk_idx].dict_page == nullptr) { continue; }
-    chunk_dict_key_counts[chunk_idx] = static_cast<size_type>(page.num_input_values);
+  for (size_t i = 0; i < _input_columns.size(); ++i) {
+    if (not _dict_transcode_eligible[i]) { continue; }
+    auto const out_idx  = static_cast<size_t>(_input_columns[i].nesting[0]);
+    auto indices_owner  = std::move(out_columns[out_idx]);
+    auto keys_col =
+      is_last_output_chunk
+        ? std::move(_dict_transcode_keys[i])
+        : std::make_unique<column>(_dict_transcode_keys[i]->view(), _stream, mr);
+    out_columns[out_idx] =
+      cudf::make_dictionary_column(std::move(keys_col), std::move(indices_owner), _stream, mr);
   }
-
-  // Pre-pass 2: Bucket chunk indices by their source input-column ordinal. Because
-  // `pass.chunks` is laid out row-group-major, appending in index order yields each column's chunks
-  // already in row-group order.
-  std::vector<std::vector<size_t>> chunks_by_input_col(_input_columns.size());
-  for (size_t c = 0; c < pass.chunks.size(); ++c) {
-    auto const col = pass.chunks[c].src_col_index;
-    if (col >= 0 and static_cast<size_t>(col) < _input_columns.size()) {
-      chunks_by_input_col[col].push_back(c);
-    }
-  }
-
-  // For each eligible input column, collect its chunks in row-group order and assemble a
-  // DICTIONARY32 output.
-  //
-  // A single-row-group column takes a zero-copy fast path (keys + decoded indices stapled
-  // together). A multi-row-group column stacks the per-chunk keys, deduplicates them, and remaps
-  // the decoded indices onto the compact key space in place -- avoiding
-  // `cudf::dictionary::detail::concatenate` and its redundant per-chunk index copy.
-  std::for_each(
-    cuda::counting_iterator<size_t>{0},
-    cuda::counting_iterator{_input_columns.size()},
-    [&](size_t i) {
-      if (not _dict_transcode_eligible[i]) { return; }
-
-      // This column's chunks, in row-group order (bucketed in pre-pass 2 above).
-      auto const& chunk_indices = chunks_by_input_col[i];
-      if (chunk_indices.empty()) { return; }
-
-      // `out_columns` is indexed by output-buffer (root column) ordinal, not input-column
-      // ordinal: a nested struct/list column contributes one entry to `_output_buffers` but one
-      // entry per leaf to `_input_columns`, so `i` and the corresponding root index can diverge
-      // as soon as any nested column precedes this one. Eligibility requires a flat (depth-1)
-      // column, so `nesting[0]` is the correct, and only, output-buffer index to use.
-      auto const out_idx = static_cast<size_t>(_input_columns[i].nesting[0]);
-
-      // Per-chunk key counts, looked up from the pre-pass 1 map.
-      std::vector<size_type> chunk_key_counts(chunk_indices.size());
-      std::transform(chunk_indices.begin(),
-                     chunk_indices.end(),
-                     chunk_key_counts.begin(),
-                     [&](size_t chunk_idx) { return chunk_dict_key_counts[chunk_idx]; });
-
-      auto& indices_col = out_columns[out_idx];
-      CUDF_EXPECTS(indices_col != nullptr and indices_col->type().id() == type_id::INT32,
-                   "Expected INT32 indices column for dict-transcoded flat string column");
-      // Claim ownership of the indices column; the `out_idx` entry in `out_columns` is now empty.
-      auto indices_owner = std::move(indices_col);
-
-      // Single row group fast path: the Parquet dictionary page's entries become the keys as-is,
-      // in page order. If a file carries duplicate dictionary entries, the
-      // shortcut is skipped and the general multi-chunk path below runs instead:
-      // `emit_single_row_group_column` returns true when it fell back (keys not distinct), leaving
-      // `indices_owner` intact for the path below.
-      auto const emit_single_row_group_column = [&]() -> bool {
-        auto const& chunk = pass.chunks[chunk_indices[0]];
-        auto keys =
-          make_keys_column_from_index_pairs(chunk.str_dict_index, chunk_key_counts[0], _stream, mr);
-        auto const num_distinct_keys = cudf::detail::distinct_count(
-          keys->view(), null_policy::INCLUDE, nan_policy::NAN_IS_VALID, _stream, mr.as_temporary());
-        if (num_distinct_keys != keys->size()) { return true; }  // fall back: dedup below
-        out_columns[out_idx] =
-          cudf::make_dictionary_column(std::move(keys), std::move(indices_owner), _stream, mr);
-        return false;
-      };
-
-      if (chunk_indices.size() == 1) {
-        bool const fallback_used = emit_single_row_group_column();
-        if (not fallback_used) { return; }
-        // Keys were not distinct: fall through to the multi-row-group path, which deduplicates.
-      }
-
-      // Multi-row-group path (dedup-and-shift): stack every chunk's keys into a single column,
-      // deduplicate the key set once, then remap each row's index onto the compact key space in
-      // place. This avoids `cudf::dictionary::detail::concatenate`, which would re-copy the
-      // already-contiguous per-chunk indices (`indices_owner`) into a fresh buffer.
-      auto const num_row_vals = static_cast<size_type>(indices_owner->size());
-
-      // Per-chunk row boundaries within the current output chunk window `[win_begin, win_end)`.
-      auto chunk_row_offsets =
-        cudf::detail::make_pinned_vector_async<size_type>(chunk_indices.size() + 1, _stream);
-      chunk_row_offsets[0] = 0;
-      auto const win_begin = read_info.skip_rows;
-      auto const win_end   = read_info.skip_rows + read_info.num_rows;
-      std::transform(
-        chunk_indices.begin(),
-        chunk_indices.end(),
-        chunk_row_offsets.begin() + 1,
-        [&](size_t chunk_idx) {
-          auto const& ck = pass.chunks[chunk_idx];
-          auto const c0  = std::clamp<size_t>(ck.start_row, win_begin, win_end);
-          auto const c1  = std::clamp<size_t>(ck.start_row + ck.num_rows, win_begin, win_end);
-          return static_cast<size_type>(c1 - c0);
-        });
-      std::inclusive_scan(
-        chunk_row_offsets.begin() + 1, chunk_row_offsets.end(), chunk_row_offsets.begin() + 1);
-      CUDF_EXPECTS(chunk_row_offsets.back() == num_row_vals,
-                   "Row counts on pass chunks must sum to the indices column size");
-
-      // Per-chunk key prefix offsets into the stacked key space: chunk k's keys occupy
-      // [key_counts_prefix[k], key_counts_prefix[k+1]).
-      auto key_counts_prefix =
-        cudf::detail::make_pinned_vector_async<size_type>(chunk_indices.size() + 1, _stream);
-      key_counts_prefix[0] = 0;
-      std::inclusive_scan(
-        chunk_key_counts.begin(), chunk_key_counts.end(), key_counts_prefix.begin() + 1);
-      auto const total_keys = key_counts_prefix.back();
-
-      // Per-chunk base offsets: where chunk k's keys begin in the shared `pass.str_dict_index`.
-      auto const key_offset_of = [&](size_t k) {
-        return static_cast<size_type>(pass.chunks[chunk_indices[k]].str_dict_index -
-                                      pass.str_dict_index.data());
-      };
-
-      // The per-chunk key ranges are contiguous in `pass.str_dict_index` iff this is the only
-      // eligible string column: chunks are laid out row-group-major, so a second string column
-      // interleaves its chunks between this one's.
-      auto const contiguous = std::all_of(
-        cuda::counting_iterator<size_t>{0},
-        cuda::counting_iterator{chunk_indices.size() - 1},
-        [&](size_t k) { return key_offset_of(k + 1) == key_offset_of(k) + chunk_key_counts[k]; });
-
-      // Device copies of the per-chunk row/key boundaries, reused by the strided key gather below
-      // and by `remap_dict_indices_by_chunk`.
-      auto const d_row_offsets =
-        cudf::detail::make_device_buffer_async(chunk_row_offsets, _stream, mr.as_temporary());
-      auto const d_key_counts_prefix =
-        cudf::detail::make_device_buffer_async(key_counts_prefix, _stream, mr.as_temporary());
-
-      // Host source for the strided gather's per-chunk base offsets. Declared at iteration scope
-      // (populated only in the strided branch) so it outlives its async copy until the synchronize.
-      auto key_base_offsets = cudf::detail::make_pinned_vector_async<size_type>(0, _stream);
-
-      // Stack this column's per-chunk keys into one STRING column, materialized per column so each
-      // `make_strings_column` stays within the 2 GiB string-offset limit.
-      //
-      // Contiguous (single eligible string column): one `make_strings_column` over the contiguous
-      // entry range.
-      //
-      // Strided (multiple string columns): a single gather `make_strings_column` that pulls each
-      // stacked position from the correct place in `pass.str_dict_index` via a counting-transform
-      // iterator.
-      std::unique_ptr<column> stacked_keys_owner;
-      if (contiguous) {
-        stacked_keys_owner = make_keys_column_from_index_pairs(
-          pass.chunks[chunk_indices[0]].str_dict_index, total_keys, _stream, mr.as_temporary());
-      } else {
-        key_base_offsets.resize(chunk_indices.size());
-        std::transform(cuda::counting_iterator<size_t>{0},
-                       cuda::counting_iterator{chunk_indices.size()},
-                       key_base_offsets.begin(),
-                       [&](size_t k) { return key_offset_of(k); });
-        auto const d_key_base_offsets =
-          cudf::detail::make_device_buffer_async(key_base_offsets, _stream, mr.as_temporary());
-
-        auto const keys_begin = cudf::detail::make_counting_transform_iterator(
-          size_type{0},
-          stacked_key_gather_fn{pass.str_dict_index.data(),
-                                cudf::device_span<size_type const>{d_key_counts_prefix.data(),
-                                                                   d_key_counts_prefix.size()},
-                                cudf::device_span<size_type const>{d_key_base_offsets.data(),
-                                                                   d_key_base_offsets.size()}});
-        stacked_keys_owner = cudf::strings::detail::make_strings_column(
-          keys_begin, keys_begin + total_keys, _stream, mr.as_temporary());
-      }
-      column_view const stacked_keys = stacked_keys_owner->view();
-
-      // Deduplicate the stacked keys. `encode` yields the compact unique keys (on `mr`, the output
-      // keys child) plus an INT32 map from each stacked-key position to its compact index.
-      auto encoded =
-        cudf::dictionary::detail::encode(stacked_keys, data_type{type_id::INT32}, _stream, mr);
-      auto encoded_contents  = encoded->release();
-      auto stacked_to_unique = std::move(
-        encoded_contents.children[dictionary_column_view::indices_column_index]);  // INT32 map
-      auto unique_keys = std::move(
-        encoded_contents
-          .children[dictionary_column_view::keys_column_index]);  // compact keys, owned on mr
-
-      // Remap every row's index onto the compact key space in place. Null rows carry a zero index
-      // (fill_pruned_offsets); the shift keeps them in range and the null mask (carried by
-      // `indices_owner`) still nullifies them in `decode`.
-      remap_dict_indices_by_chunk(
-        cudf::device_span<int32_t>{indices_owner->mutable_view().data<int32_t>(),
-                                   static_cast<std::size_t>(num_row_vals)},
-        cudf::device_span<size_type const>{d_row_offsets.data(), d_row_offsets.size()},
-        cudf::device_span<size_type const>{d_key_counts_prefix.data(), d_key_counts_prefix.size()},
-        cudf::device_span<int32_t const>{stacked_to_unique->view().data<int32_t>(),
-                                         static_cast<std::size_t>(stacked_to_unique->size())},
-        _stream,
-        mr);
-
-      _stream.sync();
-
-      out_columns[out_idx] =
-        cudf::make_dictionary_column(std::move(unique_keys), std::move(indices_owner), _stream, mr);
-    });
 }
 
 }  // namespace cudf::io::parquet::detail

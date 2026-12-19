@@ -684,6 +684,9 @@ class reader_impl {
   // Per-input-column flag indicating whether that column was selected for direct
   // Parquet-dict → DICTIONARY32 transcode.
   std::vector<bool> _dict_transcode_eligible;
+  std::vector<data_type> _dict_transcode_index_types;
+  std::vector<std::unique_ptr<column>> _dict_transcode_keys;
+  std::vector<std::unique_ptr<column>> _dict_transcode_remaps;
 
   // Indices of the output buffers to be output as DICTIONARY32 columns.
   std::unordered_set<std::size_t> _output_dict_column_indices;

@@ -4669,6 +4669,8 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   static native long getDictionaryIndicesAnnotatedCvPointer(long dictViewHandle);
 
+  static native long makeDictionaryColumn(long keysViewHandle, long indicesViewHandle);
+
   /**
    * Native method to concatenate a list column of strings (each row is a list of strings),
    * concatenates the strings within each row and returns a single strings column result.

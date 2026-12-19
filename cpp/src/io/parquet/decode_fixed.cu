@@ -135,13 +135,21 @@ __device__ void decode_dict_indices_as_int32(
         return thread_pos;
       }();
 
-      auto* dst           = reinterpret_cast<int32_t*>(data_out) + dst_pos;
       auto const num_keys = static_cast<uint32_t>(s->stream.dict_size / sizeof(string_index_pair));
       auto const idx      = sb->dict_idx[rolling_index<state_buf::dict_buf_size>(src_pos)];
       if (idx >= num_keys) {
         s->set_error_code(decode_error::DATA_STREAM_OVERRUN);
       } else {
-        *dst = idx;
+        auto const mapped = (s->setup.col.dict_remap != nullptr) ? s->setup.col.dict_remap[idx]
+                                                                 : static_cast<int32_t>(idx);
+        auto const width  = s->setup.col.dict_index_width;
+        if (width == 1) {
+          reinterpret_cast<int8_t*>(data_out)[dst_pos] = static_cast<int8_t>(mapped);
+        } else if (width == 2) {
+          reinterpret_cast<int16_t*>(data_out)[dst_pos] = static_cast<int16_t>(mapped);
+        } else {
+          reinterpret_cast<int32_t*>(data_out)[dst_pos] = mapped;
+        }
       }
     }
 
@@ -1311,7 +1319,10 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
   if constexpr (has_strings_t || has_lists_t || is_dict_int32_t) {
     if (process_nulls) {
       uint32_t const dtype_len = [&]() -> uint32_t {
-        if constexpr (is_dict_int32_t) { return sizeof(int32_t); }
+        if constexpr (is_dict_int32_t) {
+          return s->setup.col.dict_index_width != 0 ? s->setup.col.dict_index_width
+                                                    : sizeof(int32_t);
+        }
         if constexpr (has_strings_t) { return sizeof(cudf::size_type); }
         return s->output_cvt.dtype_len;
       }();

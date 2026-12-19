@@ -107,6 +107,11 @@ public final class ColumnVector extends ColumnView {
     return new ColumnVector(cvPtr, this);
   }
 
+  public static ColumnVector fromDictionary(ColumnView keys, ColumnView indices) {
+    return new ColumnVector(
+        ColumnView.makeDictionaryColumn(keys.getNativeView(), indices.getNativeView()));
+  }
+
   private static OffHeapState makeOffHeap(DType type, long rows, Optional<Long> nullCount,
       DeviceMemoryBuffer dataBuffer, DeviceMemoryBuffer validityBuffer,
       DeviceMemoryBuffer offsetBuffer) {

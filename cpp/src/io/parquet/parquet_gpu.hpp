@@ -592,7 +592,9 @@ struct ColumnChunkDesc {
 
   bool is_strings_to_cat{};    // convert strings to hashes
   bool is_large_string_col{};  // `true` if string data uses 64-bit offsets
+  uint8_t dict_index_width{};  // 1=INT8, 2=INT16, 4=INT32 when transcoding dict indices directly
   int32_t src_file_idx{};      // source file index
+  int32_t const* dict_remap{}; // optional local-to-unified dictionary index remap table
 };
 
 /**

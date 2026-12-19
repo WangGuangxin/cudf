@@ -17,6 +17,7 @@
 #include <cudf/datetime.hpp>
 #include <cudf/detail/structs/utilities.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
+#include <cudf/dictionary/dictionary_factories.hpp>
 #include <cudf/dictionary/encode.hpp>
 #include <cudf/json/json.hpp>
 #include <cudf/lists/combine.hpp>
@@ -3158,6 +3159,23 @@ Java_ai_rapids_cudf_ColumnView_getDictionaryIndicesAnnotatedCvPointer(JNIEnv* en
     auto const* dict_cv = reinterpret_cast<cudf::column_view const*>(dict_view_handle);
     cudf::dictionary_column_view const dcv(*dict_cv);
     return ptr_as_jlong(new cudf::column_view(dcv.get_indices_annotated()));
+  }
+  JNI_CATCH(env, 0);
+}
+
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ColumnView_makeDictionaryColumn(JNIEnv* env,
+                                                                            jclass,
+                                                                            jlong keys_view_handle,
+                                                                            jlong indices_view_handle)
+{
+  JNI_NULL_CHECK(env, keys_view_handle, "keys view handle is null", 0);
+  JNI_NULL_CHECK(env, indices_view_handle, "indices view handle is null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    auto const* keys_cv    = reinterpret_cast<cudf::column_view const*>(keys_view_handle);
+    auto const* indices_cv = reinterpret_cast<cudf::column_view const*>(indices_view_handle);
+    return release_as_jlong(cudf::make_dictionary_column(*keys_cv, *indices_cv));
   }
   JNI_CATCH(env, 0);
 }

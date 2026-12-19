@@ -814,11 +814,11 @@ table_with_metadata reader_impl::read_chunk_internal(read_mode mode)
   auto& subpass         = *pass.subpass;
   auto const& read_info = subpass.output_chunk_read_info[subpass.current_output_chunk];
 
-  // Re-apply INT32 output buffer types for columns marked eligible during subpass setup, in case
-  // `read_chunk()` reset `_output_buffers` from `_output_buffers_template` between chunks.
+  // Re-apply compact index output buffer types for columns marked eligible during subpass setup,
+  // in case `read_chunk()` reset `_output_buffers` from `_output_buffers_template` between chunks.
   for (std::size_t i = 0; i < _dict_transcode_eligible.size(); ++i) {
     if (_dict_transcode_eligible[i]) {
-      _output_buffers[_input_columns[i].nesting[0]].type = data_type{type_id::INT32};
+      _output_buffers[_input_columns[i].nesting[0]].type = _dict_transcode_index_types[i];
     }
   }
 

@@ -43,6 +43,7 @@
 #include <cuda/stream>
 #include <cuda/warp>
 #include <thrust/binary_search.h>
+#include <thrust/for_each.h>
 #include <thrust/scan.h>
 #include <thrust/sequence.h>
 #include <thrust/transform.h>
@@ -628,20 +629,27 @@ std::pair<std::unique_ptr<table>, std::vector<size_type>> hash_partition_table_g
   // Copy partition offsets to pinned host memory asynchronously
   auto const pinned_offsets = cudf::detail::make_pinned_vector_async(histogram, stream);
 
-  // Build scatter map: atomically increment partition offsets
-  cuda::device_buffer<size_type> scatter_map(stream, temp_mr, num_rows, cuda::no_init);
-  thrust::transform(
+  // Build gather map: atomically increment partition offsets to place each row, and record
+  // the inverse so the output is gathered instead of scattered into a full copy of `input`
+  cuda::device_buffer<size_type> gather_map(stream, temp_mr, num_rows, cuda::no_init);
+  thrust::for_each_n(
     cudf::detail::exec_policy_nosync(stream, mr),
-    row_partition_numbers.begin(),
-    row_partition_numbers.end(),
-    scatter_map.begin(),
-    [offsets = histogram.data()] __device__(size_type partition_number) -> size_type {
-      cuda::atomic_ref<size_type, cuda::thread_scope_device> ref(offsets[partition_number]);
-      return ref.fetch_add(1, cuda::memory_order_relaxed);
+    cuda::counting_iterator<size_type>{0},
+    num_rows,
+    [partitions = row_partition_numbers.data(),
+     offsets    = histogram.data(),
+     gather     = gather_map.data()] __device__(size_type row) {
+      cuda::atomic_ref<size_type, cuda::thread_scope_device> ref(offsets[partitions[row]]);
+      gather[ref.fetch_add(1, cuda::memory_order_relaxed)] = row;
     });
 
-  // Scatter input rows into partitioned output
-  auto output = detail::scatter(input, scatter_map, input, stream, mr);
+  // Gather input rows into partitioned output
+  auto output = detail::gather(input,
+                               gather_map,
+                               out_of_bounds_policy::DONT_CHECK,
+                               negative_index_policy::NOT_ALLOWED,
+                               stream,
+                               mr);
 
   stream.sync();  // Pinned async D2H copy must finish before returning host vec
 
@@ -1088,28 +1096,83 @@ struct dispatch_map_type {
                            histogram.end(),
                            histogram.begin());
 
-    // Copy offsets to host before the transform below modifies the histogram
+    // Copy partition offsets to host
     auto const partition_offsets = cudf::detail::make_std_vector(histogram, stream);
 
-    // Unfortunately need to materialize the scatter map because
-    // `detail::scatter` requires multiple passes through the iterator
-    cuda::device_buffer<size_type> scatter_map(
-      stream, mr.get_temporary_mr(), partition_map.size(), cuda::no_init);
+    auto const num_rows = partition_map.size();
+    auto const temp_mr  = mr.get_temporary_mr();
+    cuda::device_buffer<size_type> gather_map(stream, temp_mr, num_rows, cuda::no_init);
+    // Partition numbers are in [0, num_partitions), so only the low bits need sorting
+    int const end_bit =
+      std::max(1, static_cast<int>(cuda::std::bit_width(static_cast<uint32_t>(num_partitions))));
+    constexpr int ATOMIC_MIN_EFFECTIVE_PARTITIONS_LOG2 = 12;  // 4096
+    constexpr int SINGLE_RADIX_PASS_BITS               = 8;
+    bool use_atomics                                   = false;
+    if (end_bit > SINGLE_RADIX_PASS_BITS) {
+      uint64_t sum_sq_sizes = 0;
+      for (std::size_t i = 0; i + 1 < partition_offsets.size(); ++i) {
+        auto const size = static_cast<uint64_t>(partition_offsets[i + 1] - partition_offsets[i]);
+        sum_sq_sizes += size * size;
+      }
+      auto const rows = static_cast<uint64_t>(num_rows);
+      use_atomics =
+        ((rows * rows) >> ATOMIC_MIN_EFFECTIVE_PARTITIONS_LOG2) >= sum_sq_sizes && num_rows > 0;
+    }
 
-    // For each `partition_map[i]`, atomically increment the corresponding
-    // partition offset to determine `i`s location in the output
-    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
-                      partition_map.begin<MapType>(),
-                      partition_map.end<MapType>(),
-                      scatter_map.begin(),
-                      [offsets = histogram.data()] __device__(auto partition_number) {
-                        return atomicAdd(&offsets[partition_number], 1);
-                      });
+    if (use_atomics) {
+      constexpr size_type GATHER_MAP_BLOCK_SIZE = 256;
+      auto const grid = cudf::detail::div_rounding_up_safe(num_rows, GATHER_MAP_BLOCK_SIZE);
+      if constexpr (std::is_same_v<MapType, size_type>) {
+        scatter_row_indices_atomic<<<grid, GATHER_MAP_BLOCK_SIZE, 0, stream.get()>>>(
+          partition_map.data<size_type>(), num_rows, histogram.data(), gather_map.data());
+      } else {
+        cuda::device_buffer<size_type> wide_map(stream, temp_mr, num_rows, cuda::no_init);
+        thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
+                          partition_map.begin<MapType>(),
+                          partition_map.end<MapType>(),
+                          wide_map.begin(),
+                          [] __device__(MapType v) -> size_type { return static_cast<size_type>(v); });
+        scatter_row_indices_atomic<<<grid, GATHER_MAP_BLOCK_SIZE, 0, stream.get()>>>(
+          wide_map.data(), num_rows, histogram.data(), gather_map.data());
+      }
+      CUDF_CUDA_TRY(cudaGetLastError());
+    } else {
+      cuda::device_buffer<size_type> row_indices(stream, temp_mr, num_rows, cuda::no_init);
+      thrust::sequence(
+        cudf::detail::exec_policy_nosync(stream, mr), row_indices.begin(), row_indices.end());
+      cuda::device_buffer<MapType> sorted_partitions(stream, temp_mr, num_rows, cuda::no_init);
+      std::size_t sort_temp_bytes{};
+      CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(nullptr,
+                                                    sort_temp_bytes,
+                                                    partition_map.begin<MapType>(),
+                                                    sorted_partitions.data(),
+                                                    row_indices.data(),
+                                                    gather_map.data(),
+                                                    num_rows,
+                                                    0,
+                                                    end_bit,
+                                                    stream.get()));
+      cuda::device_buffer<std::byte> sort_temp(stream, temp_mr, sort_temp_bytes, cuda::no_init);
+      CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(sort_temp.data(),
+                                                    sort_temp_bytes,
+                                                    partition_map.begin<MapType>(),
+                                                    sorted_partitions.data(),
+                                                    row_indices.data(),
+                                                    gather_map.data(),
+                                                    num_rows,
+                                                    0,
+                                                    end_bit,
+                                                    stream.get()));
+    }
 
-    // Scatter the rows into their partitions
-    auto scattered = detail::scatter(t, scatter_map, t, stream, mr);
+    auto partitioned = detail::gather(t,
+                                      gather_map,
+                                      out_of_bounds_policy::DONT_CHECK,
+                                      negative_index_policy::NOT_ALLOWED,
+                                      stream,
+                                      mr);
 
-    return std::pair{std::move(scattered), std::move(partition_offsets)};
+    return std::pair{std::move(partitioned), std::move(partition_offsets)};
   }
 
   template <typename MapType, typename... Args>

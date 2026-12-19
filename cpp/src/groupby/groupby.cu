@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "groupby/hash/small_domain_groupby.hpp"
+
 #include <cudf/aggregation/host_udf.hpp>
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
@@ -218,6 +220,14 @@ std::pair<std::unique_ptr<table>, std::vector<aggregation_result>> groupby::aggr
   verify_valid_requests(requests);
 
   if (_keys.num_rows() == 0) { return {empty_like(_keys), empty_results(requests, stream, mr)}; }
+
+  if (_keys_are_sorted == sorted::NO) {
+    if (auto fast =
+          detail::hash::try_small_domain_groupby(_keys, _include_null_keys, requests, stream, mr);
+        fast.has_value()) {
+      return std::move(*fast);
+    }
+  }
 
   return detail::hash::groupby(requests, helper(), stream, mr);
 }
